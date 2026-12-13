@@ -148,7 +148,7 @@ impl Kernel {
 
     pub fn alloc_tls(&mut self, mem: &mut Memory) -> u64 {
         let t = self.next_tls;
-        self.next_tls += 0x1000;
+        self.next_tls += 0x10000; // 64 KiB apart: safe for 16 KiB host pages in NCE mode
         mem.map(t, 0x1000);
         t
     }

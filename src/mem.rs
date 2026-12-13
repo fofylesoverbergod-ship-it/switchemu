@@ -33,7 +33,8 @@ impl Drop for Backing {
     fn drop(&mut self) {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         if let Backing::Fixed(p, n) = *self {
-            unsafe { libc::munmap(p as *mut libc::c_void, n) };
+            let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as usize;
+            unsafe { libc::munmap(p as *mut libc::c_void, (n + page - 1) & !(page - 1)) };
         }
     }
 }
@@ -84,7 +85,8 @@ impl Memory {
 
     #[cfg(any(target_os = "linux", target_os = "android"))]
     fn map_fixed(base: u64, size: usize) -> Backing {
-        let len = (size + 0xFFF) & !0xFFF;
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as usize;
+        let len = (size + page - 1) & !(page - 1);
         let p = unsafe {
             libc::mmap(base as *mut libc::c_void, len, libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
                 libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0)
@@ -93,7 +95,7 @@ impl Memory {
             if p != libc::MAP_FAILED {
                 unsafe { libc::munmap(p, len) };
             }
-            panic!("NCE: cannot map guest memory at {base:#x} (+{size:#x}); host address already in use");
+            panic!("NCE: cannot map guest memory at {base:#x} (+{size:#x}); address in use or not aligned to the {page}-byte host page");
         }
         Backing::Fixed(p as *mut u8, size)
     }

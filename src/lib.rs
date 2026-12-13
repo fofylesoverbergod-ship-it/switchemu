@@ -1,6 +1,7 @@
 //! switchemu core: usable from the desktop binary and from the Android app (JNI).
 pub mod cpu;
 pub mod gfx;
+pub mod gpu;
 pub mod hid;
 pub mod ipc;
 pub mod kernel;
@@ -93,8 +94,9 @@ pub fn boot(file: &[u8], name: &str, nce: bool) -> Result<(kernel::Kernel, mem::
     if nce {
         let sites = nce::count_sites(&mut mem, loaded.text.0, loaded.text.1);
         let tramp_len = ((sites + 4) * nce::TRAMP_SLOT + 0xFFF) & !0xFFF;
-        mem.map(loaded.image_end, tramp_len as usize);
-        let n = nce::patch(&mut mem, loaded.text.0, loaded.text.1, loaded.image_end, tramp_len)?;
+        let tramp = (loaded.image_end + 0xFFFF) & !0xFFFF; // 64 KiB aligned for 16 KiB host pages
+        mem.map(tramp, tramp_len as usize);
+        let n = nce::patch(&mut mem, loaded.text.0, loaded.text.1, tramp, tramp_len)?;
         nce::patch(&mut mem, STUBS, STUBS + 8, STUBS + 0x100, 0xF00)?;
         k.nce = true;
         eprintln!("[nce] patched {n} sites in {:#x}..{:#x}", loaded.text.0, loaded.text.1);

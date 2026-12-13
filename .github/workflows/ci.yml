@@ -25,6 +25,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: for d in fptest threads gfxtest; do sh homebrew/build.sh homebrew/$d; done
+      - run: |
+          [ -f /opt/devkitpro/libnx/lib/libdeko3d.a ] || dkp-pacman -S --noconfirm deko3d
+          LIBS=-ldeko3d sh homebrew/build.sh homebrew/gpuclear
       - uses: actions/upload-artifact@v4
         with: { name: homebrew, path: homebrew/*/*.nro }
 
@@ -51,6 +54,10 @@ jobs:
           grep -q "read: hi from the host sd card" out.txt
           grep -q "PLUS pressed" out.txt
           grep -q "2+2=4" sdmc/written_by_switch.txt
+          $E homebrew/gpuclear/gpuclear.nro --headless --frames 60 --press PLUS:30:32 --dump gpu.ppm 2>&1 | tee o.txt
+          grep -q "deko3d shut down cleanly" o.txt
+          grep -qE "gpu: [0-9]+ methods, [1-9][0-9]* clears" o.txt
+          python3 -c "import sys;d=open('gpu.ppm','rb').read();p=d[d.index(b'255\\n')+4:][:3];print('pixel',list(p));sys.exit(0 if p[1]==64 and p[2]>p[0] else 1)"
 
   nce-arm64:
     needs: [homebrew]
@@ -72,6 +79,8 @@ jobs:
             $E homebrew/gfxtest/gfxtest.nro --headless --frames 150 --press RIGHT:20:60 --press PLUS:140:142 $mode | tee o.txt
             grep -q "read: hi from the host sd card" o.txt
             grep -q "PLUS pressed" o.txt
+            $E homebrew/gpuclear/gpuclear.nro --headless --frames 60 --press PLUS:30:32 $mode 2>&1 | tee o.txt
+            grep -q "deko3d shut down cleanly" o.txt
           done
 
   android:

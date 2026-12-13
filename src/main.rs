@@ -21,6 +21,7 @@ fn main() {
         std::process::exit(1)
     });
     k.ipc_log = args.iter().any(|a| a == "--ipc");
+    k.gfx.gpu.log = args.iter().any(|a| a == "--gpu");
 
     let opt = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
     if let Some(d) = opt("--sdmc") {
@@ -106,6 +107,9 @@ fn main() {
     let secs = t0.elapsed().as_secs_f64();
     eprintln!("[emu] {} instructions in {:.2}s = {:.1} MIPS", k.instructions, secs, k.instructions as f64 / secs / 1e6);
     eprintln!("[emu] frames presented by guest: {}", k.gfx.frames);
+    if k.gfx.gpu.methods > 0 {
+        eprintln!("[emu] gpu: {} methods, {} clears", k.gfx.gpu.methods, k.gfx.gpu.clears);
+    }
     if let Some(path) = dump {
         let mut ppm = format!("P6\n{} {}\n255\n", gfx::SCREEN_W, gfx::SCREEN_H).into_bytes();
         for px in &k.gfx.frame {

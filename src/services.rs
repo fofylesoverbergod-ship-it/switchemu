@@ -139,13 +139,28 @@ pub fn dispatch(k: &mut Kernel, mem: &mut Memory, req: &Req) -> Result<Reply, St
             }
             Reply::ok().data(&err.to_le_bytes())
         }
+        (n, 11) if n.starts_with("nvdrv") => {
+            // Ioctl2(fd, request): in buffer, extra in buffer, out buffer
+            let (fd, rq) = (req.u32_at(0), req.u32_at(4));
+            let mut data = read_auto_in(mem, req, 0)?;
+            let extra = read_auto_in(mem, req, 1)?;
+            let err = k.gfx.nv_ioctl2(mem, fd, rq, &mut data, &extra);
+            if k.ipc_log { eprintln!("[nv] ioctl2 fd {fd} {rq:#010x} data {} extra {} bufs {:x?}", data.len(), extra.len(), req.bufs); }
+            if let Some((addr, size)) = out_buf(req) {
+                let _ = mem.write(addr, &data[..data.len().min(size)]);
+            }
+            Reply::ok().data(&err.to_le_bytes())
+        }
         (n, 4) if n.starts_with("nvdrv") => {
             let e = k.new_handle(Obj::Event(true));
             let mut r = Reply::ok().data(&0u32.to_le_bytes());
             r.copy.push(e);
             r
         }
-        (n, _) if n.starts_with("nvdrv") => Reply::ok().data(&0u32.to_le_bytes()),
+        (n, c) if n.starts_with("nvdrv") => {
+            if k.ipc_log { eprintln!("[nv] nvdrv cmd {c}"); }
+            Reply::ok().data(&0u32.to_le_bytes())
+        }
 
         // ---- vi ----
         ("vi:m", 2) | ("vi:s", 1) | ("vi:u", 0) => Reply::ok().obj("IApplicationDisplayService"),
@@ -203,6 +218,17 @@ fn in_buf(req: &Req) -> Option<(u64, usize)> {
 fn out_buf(req: &Req) -> Option<(u64, usize)> {
     req.bufs.c.iter().chain(req.bufs.b.iter()).find(|b| b.1 > 0).copied()
 }
+/// The k-th "auto select" input buffer: sent as both an X (pointer) and an A (map) descriptor,
+/// one of which is empty.
+fn read_auto_in(mem: &mut Memory, req: &Req, k: usize) -> Result<Vec<u8>, String> {
+    let x = req.bufs.x.get(k).copied().filter(|b| b.1 > 0);
+    let a = req.bufs.a.get(k).copied().filter(|b| b.1 > 0);
+    let Some((addr, size)) = x.or(a) else { return Ok(Vec::new()) };
+    let mut v = vec![0u8; size];
+    mem.read(addr, &mut v).map_err(|f| format!("{} cmd {}: in buffer fault {:#x}", req.kind, req.cmd, f.0))?;
+    Ok(v)
+}
+
 fn read_in_buf(mem: &mut Memory, req: &Req) -> Result<Vec<u8>, String> {
     let Some((addr, size)) = in_buf(req) else { return Ok(Vec::new()) };
     let mut v = vec![0u8; size];

@@ -18,7 +18,6 @@ pub struct Surface {
     pub format: u32,
 }
 
-#[derive(Default)]
 pub struct Gfx {
     pub nvmap: HashMap<u32, (u64, u32)>, // handle/id -> (addr, size)
     next_nvmap: u32,
@@ -29,7 +28,15 @@ pub struct Gfx {
     pub dirty: bool,
     pub present_wait: bool,
     pub nv_fds: HashMap<u32, String>,
+    pub gpu: crate::gpu::Gpu,
     next_fd: u32,
+}
+
+/// Syncpoint used for all GPU channel fences (work completes synchronously at submit).
+const GPU_SYNCPT: u32 = 18;
+
+fn rd64(b: &[u8], o: usize) -> u64 {
+    rd32(b, o) as u64 | (rd32(b, o + 4) as u64) << 32
 }
 
 fn rd32(b: &[u8], o: usize) -> u32 {
@@ -38,7 +45,19 @@ fn rd32(b: &[u8], o: usize) -> u32 {
 
 impl Gfx {
     pub fn new() -> Self {
-        Gfx { frame: vec![0; SCREEN_W * SCREEN_H], next_nvmap: 1, next_fd: 1, ..Default::default() }
+        Gfx {
+            nvmap: HashMap::new(),
+            next_nvmap: 1,
+            slots: HashMap::new(),
+            next_slot: 0,
+            frame: vec![0; SCREEN_W * SCREEN_H],
+            frames: 0,
+            dirty: false,
+            present_wait: false,
+            nv_fds: HashMap::new(),
+            next_fd: 1,
+            gpu: crate::gpu::Gpu::new(),
+        }
     }
 
     pub fn nv_open(&mut self, path: &str) -> u32 {
@@ -85,9 +104,65 @@ impl Gfx {
                 let size = self.nvmap.get(&h).map(|e| e.1).unwrap_or(0);
                 put(data, 8, if rd32(data, 4) == 1 { size } else { 0 });
             }
+            ("/dev/nvhost-as-gpu", 0x4102) => {
+                // ALLOC_SPACE {pages, page_size, flags, pad, offset}
+                let (pages, page_size, flags) = (rd32(data, 0) as u64, rd32(data, 4) as u64, rd32(data, 8));
+                if flags & 1 == 0 {
+                    let va = self.gpu.alloc_va(pages * page_size, page_size);
+                    put(data, 0x10, va as u32);
+                    put(data, 0x14, (va >> 32) as u32);
+                }
+            }
+            ("/dev/nvhost-as-gpu", 0x4106) => {
+                // MAP_BUFFER_EX {flags, kind, nvmap_handle, page_size, buffer_offset, mapping_size, offset}
+                let flags = rd32(data, 0);
+                let h = rd32(data, 8);
+                let buf_off = rd64(data, 0x10);
+                let (addr, nsize) = self.nvmap.get(&h).copied().unwrap_or((0, 0));
+                let mut size = rd64(data, 0x18);
+                if size == 0 { size = nsize as u64 - buf_off.min(nsize as u64); }
+                let va = if flags & 1 != 0 { rd64(data, 0x20) } else { self.gpu.alloc_va(size, rd32(data, 0xC) as u64) };
+                if addr != 0 {
+                    self.gpu.map(va, size, addr + buf_off);
+                }
+                put(data, 0x20, va as u32);
+                put(data, 0x24, (va >> 32) as u32);
+            }
+            ("/dev/nvhost-as-gpu", 0x4105) => {
+                // UNMAP_BUFFER {offset}
+                self.gpu.unmap(rd64(data, 0));
+            }
+            ("/dev/nvhost-gpu", 0x481A) => {
+                // ALLOC_GPFIFO_EX2 -> fence {id, value} at 0xC
+                put(data, 0xC, GPU_SYNCPT);
+                put(data, 0x10, self.gpu.syncpts[GPU_SYNCPT as usize]);
+            }
             _ => {} // generic: echo input back (already in `data`)
         }
         0
+    }
+
+    /// Ioctl2: an ioctl with an extra input buffer (used for GPFIFO submission).
+    pub fn nv_ioctl2(&mut self, mem: &mut Memory, fd: u32, cmd: u32, data: &mut Vec<u8>, extra: &[u8]) -> u32 {
+        let dev = self.nv_fds.get(&fd).cloned().unwrap_or_default();
+        if dev == "/dev/nvhost-gpu" && matches!(cmd & 0xFF, 0x08 | 0x1B) {
+            // SUBMIT_GPFIFO {gpfifo, num_entries, flags, fence{id, value}} + entries in `extra`
+            let n = rd32(data, 8) as usize;
+            let entries: Vec<u64> = extra.chunks(8).take(n).map(|c| {
+                let mut b = [0u8; 8];
+                b[..c.len()].copy_from_slice(c);
+                u64::from_le_bytes(b)
+            }).collect();
+            self.gpu.submit(mem, &entries);
+            let sp = &mut self.gpu.syncpts[GPU_SYNCPT as usize];
+            *sp = sp.wrapping_add(2);
+            let v = *sp;
+            if data.len() < 0x18 { data.resize(0x18, 0); }
+            data[0x10..0x14].copy_from_slice(&GPU_SYNCPT.to_le_bytes());
+            data[0x14..0x18].copy_from_slice(&v.to_le_bytes());
+            return 0;
+        }
+        self.nv_ioctl(fd, cmd, data)
     }
 
     // Handle an IGraphicBufferProducer transaction. Returns reply parcel bytes.
