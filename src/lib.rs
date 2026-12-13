@@ -95,7 +95,9 @@ pub fn boot(file: &[u8], name: &str, nce: bool) -> Result<(kernel::Kernel, mem::
     mem.write_n(STUBS + 4, 4, 0xD400_0141).unwrap(); // svc #0xA
 
     let mut k = kernel::Kernel::new(kernel::HEAP_REGION.0);
-    mem.map(k.heap_base, HEAP_SIZE);
+    if is_nro {
+        mem.map(k.heap_base, HEAP_SIZE); // NROs get an override heap; NSOs grow theirs with svcSetHeapSize
+    }
 
     let mut cpu = cpu::Cpu::new();
     cpu.pc = loaded.entry;
