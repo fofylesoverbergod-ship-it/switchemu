@@ -20,6 +20,9 @@ pub struct Gpu {
     next_va: u64,
     /// Bound engine class per subchannel.
     subch: [u32; 8],
+    /// inline-to-memory engine registers (methods 0x60..0x6D) and write cursor
+    i2m: [u32; 0x10],
+    i2m_pos: u64,
     regs3d: Vec<u32>,
     regs_dma: Vec<u32>,
     pub syncpts: Vec<u32>,
@@ -48,7 +51,7 @@ pub struct Gpu {
 
 impl Gpu {
     pub fn new() -> Self {
-        Gpu { maps: Vec::new(), next_va: 0x4_0000_0000, subch: [0; 8], regs3d: vec![0; 0x1000], regs_dma: vec![0; 0x800], syncpts: vec![0; 192],
+        Gpu { maps: Vec::new(), next_va: 0x4_0000_0000, subch: [0; 8], i2m: [0; 0x10], i2m_pos: 0, regs3d: vec![0; 0x1000], regs_dma: vec![0; 0x800], syncpts: vec![0; 192],
             clears: 0, methods: 0, macros: 0, draws: 0, copies: 0, vk: None, rt_bh: 1, spv_cache: Default::default(), indexed: false, depth: Default::default(), shader_errors: Vec::new(), cbufs: [[(0, 0); 18]; 5], log: false,
             mme_code: vec![0; 0x2000], mme_code_ptr: 0, mme_start: vec![0; 0x80], mme_start_ptr: 0, pending_macro: None }
     }
@@ -149,8 +152,13 @@ impl Gpu {
             if method == 0xC0 { self.dma_launch(mem, val); }
             return;
         }
+        if (0x60..=0x6D).contains(&method) && matches!(self.subch[sub], MAXWELL_3D | 0xA140 | 0xB1C0) {
+            self.flush_macro(mem);
+            self.i2m_method(mem, method, val);
+            return;
+        }
         if self.subch[sub] != MAXWELL_3D {
-            return; // 2D, compute, inline-to-memory engines: not yet
+            return; // 2D, compute engines: not yet
         }
         if method >= 0xE00 {
             // Macro call: even method starts a call (first parameter), odd method appends parameters.
@@ -165,6 +173,40 @@ impl Gpu {
         }
         self.flush_macro(mem);
         self.method_3d(mem, method, val);
+    }
+
+    /// Inline-to-memory: LAUNCH_DMA (0x6C) starts a transfer, LOAD_INLINE_DATA (0x6D) streams
+    /// the bytes into a pitch-linear or block-linear destination. Used to upload shaders/buffers.
+    fn i2m_method(&mut self, mem: &mut Memory, method: usize, val: u32) {
+        let r = &mut self.i2m;
+        r[method - 0x60] = val;
+        if method == 0x6C {
+            self.i2m_pos = 0;
+            return;
+        }
+        if method != 0x6D { return; }
+        let r = self.i2m;
+        let (line_len, lines) = (r[0] as u64, r[1].max(1) as u64);
+        let dst = ((r[2] as u64 & 0xFF) << 32) | r[3] as u64;
+        let pitch_layout = r[0xC] & 1 != 0;
+        let total = line_len * lines;
+        for k in 0..4u64 {
+            let p = self.i2m_pos + k;
+            if p >= total || line_len == 0 { break; }
+            let (y, x) = (p / line_len, p % line_len);
+            let off = if pitch_layout {
+                y * r[4] as u64 + x
+            } else {
+                let bh = 1u64 << ((r[5] >> 4) & 0xF);
+                let gobs_x = (r[6] as u64).max(line_len).div_ceil(64);
+                (y / (8 * bh)) * gobs_x * bh * 512 + (x / 64) * bh * 512 + ((y % (8 * bh)) / 8) * 512
+                    + ((x % 64) / 32) * 256 + ((y % 8) / 2) * 64 + ((x % 32) / 16) * 32 + (y % 2) * 16 + (x % 16)
+            };
+            if let Some(c) = self.translate(dst + off) {
+                let _ = mem.write_n(c, 1, ((val >> (8 * k)) & 0xFF) as u64);
+            }
+        }
+        self.i2m_pos += 4;
     }
 
     /// A 3D-engine register write (from the pushbuffer or from a macro).
@@ -313,7 +355,14 @@ impl Gpu {
                 Ok(_) => {}
                 Err(e) => { if self_report(&mut cb.gpu.shader_errors, &e) { eprintln!("[gpu] vertex shader: {e}"); } return; }
             }
-            if std::env::var("GPU_VTX").is_ok() { eprintln!("[vtx] id {v} pos {:?}", &t.attr_out[0x1C..0x20]); }
+            if std::env::var("GPU_VTX").is_ok() {
+                eprintln!("[vtx] id {v} in {:?} pos {:?}", &t.attr_in[0x20..0x30], &t.attr_out[0x1C..0x20]);
+                if v == ids[0] {
+                    eprintln!("[vtx] attr fmts {:x?}", (0..6).map(|a| r[0x458 + a]).collect::<Vec<_>>());
+                    eprintln!("[vtx] streams {:x?}", (0..3).map(|b| (r[0x700 + b * 4], r[0x701 + b * 4], r[0x702 + b * 4])).collect::<Vec<_>>());
+                    eprintln!("[vtx] vs code {:x?}", &vs.code[..vs.code.len().min(40)]);
+                }
+            }
             verts.push(t);
         }
         if use_vk {
@@ -352,6 +401,12 @@ impl Gpu {
                 outp
             };
             for k in 2..poly.len() { tris.push([poly[0].clone(), poly[k - 1].clone(), poly[k].clone()]); }
+        }
+        if std::env::var_os("GPU_SUMMARY").is_some() {
+            let vf = |k: usize| f32::from_bits(r[0x280 + k]);
+            eprintln!("[draw] topo {topo} n {} idx {indexed} tris {} vp scale ({},{}) trans ({},{}) rt {:#x}{:08x} fmt {:#x} pos0 {:?} cull {:#x} blend {}",
+                order.len(), tris.len(), vf(0), vf(1), vf(3), vf(4), r[0x200], r[0x201], r[0x204],
+                verts.first().map(|v| v.attr_out[0x1C..0x20].to_vec()), if r[0x646] & 1 != 0 { r[0x648] } else { 0 }, r[0x4D8] & 1);
         }
         // culling: front face from window-space winding
         let cull = if r[0x646] & 1 != 0 { r[0x648] } else { 0 };
@@ -699,6 +754,9 @@ impl Gpu {
             0xCF | 0xD0 => [to8(col[2]), to8(col[1]), to8(col[0]), to8(col[3])],
             _ => [to8(col[0]), to8(col[1]), to8(col[2]), to8(col[3])],
         };
+        if std::env::var_os("GPU_SUMMARY").is_some() {
+            eprintln!("[gpu] clear rt{rt} va={va:#x} {width}x{height} fmt={format:#x} tile={tile:#x} color={col:?} mapped={}", self.translate(va).is_some());
+        }
         let Some(cpu) = self.translate(va) else { return };
         let linear = tile & 0x1000 != 0;
         let bytes = if linear {

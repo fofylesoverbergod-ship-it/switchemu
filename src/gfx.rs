@@ -260,6 +260,11 @@ impl Gfx {
         if mem.read(addr, &mut raw).is_err() {
             return;
         }
+        if std::env::var_os("GPU_SUMMARY").is_some() {
+            let nz = raw.iter().filter(|&&b| b != 0).count();
+            eprintln!("[present] slot {slot} nvmap {} cpu {addr:#x} {}x{} pitch {} layout {} bh {} fmt {:#x} nonzero {nz}/{}",
+                s.nvmap_id, s.width, s.height, s.pitch, s.layout, s.block_height_log2, s.format, raw.len());
+        }
         let pitch = s.pitch as usize;
         let bh = 1usize << s.block_height_log2;
         let gobs_x = pitch.div_ceil(64);

@@ -75,6 +75,8 @@ pub fn run(p: &Program, t: &mut Thread, ip: Option<&Interp>, cb: &mut dyn Cbuf) 
             eprintln!("  pc {:3} {:016x} p{}{} r{}={:#x} r{}={:#x} preds {:?}", pc - 1, i, if pneg {"!"} else {""}, pg, a, t.get(a), d, t.get(d), &t.pred[..4]);
         }
         let op16 = (i >> 48) as u32;
+        // 0x38xx/0x39xx immediate ALU forms: bit 56 is the immediate's sign, not part of the opcode
+        let op16 = if op16 >> 9 == 0x1C { op16 & !0x100 } else { op16 };
         // operand B for the "register / cbuf / immediate" ALU forms
         let form = op16 >> 12; // 0x5 reg, 0x4 cbuf, 0x3 imm (0x38/0x39)
         let opb = |t: &Thread, cb: &mut dyn Cbuf| -> u32 {
