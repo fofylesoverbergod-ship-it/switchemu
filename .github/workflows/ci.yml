@@ -1,0 +1,53 @@
+name: ci
+on: [push, pull_request, workflow_dispatch]
+
+jobs:
+  emulator-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test --release
+      - run: cargo build --release
+      - uses: actions/upload-artifact@v4
+        with: { name: switchemu-linux, path: target/release/switchemu }
+
+  emulator-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo build --release
+      - uses: actions/upload-artifact@v4
+        with: { name: switchemu-windows, path: target/release/switchemu.exe }
+
+  homebrew:
+    runs-on: ubuntu-latest
+    container: devkitpro/devkita64
+    steps:
+      - uses: actions/checkout@v4
+      - run: for d in fptest threads gfxtest; do sh homebrew/build.sh homebrew/$d; done
+      - uses: actions/upload-artifact@v4
+        with: { name: homebrew, path: homebrew/*/*.nro }
+
+  e2e:
+    needs: [emulator-linux, homebrew]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: switchemu-linux, path: bin }
+      - uses: actions/download-artifact@v4
+        with: { name: homebrew, path: homebrew }
+      - name: run homebrew in the emulator
+        run: |
+          set -e
+          E=bin/switchemu; chmod +x $E
+          python3 tools/make_test_nro.py tests/hello.nro
+          $E tests/hello.nro --headless | grep -q "Hello from Switch"
+          $E homebrew/fptest/fptest.nro --headless | grep -q "strlen = 999"
+          $E homebrew/threads/threads.nro --headless | grep -q "counter = 4000"
+          mkdir -p sdmc && echo "hi from the host sd card" > sdmc/hello.txt
+          $E homebrew/gfxtest/gfxtest.nro --headless --frames 150 --press RIGHT:20:60 --press PLUS:140:142 > out.txt
+          cat out.txt
+          grep -q "read: hi from the host sd card" out.txt
+          grep -q "PLUS pressed" out.txt
+          grep -q "2+2=4" sdmc/written_by_switch.txt

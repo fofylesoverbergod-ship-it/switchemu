@@ -1,0 +1,7 @@
+/target
+/.cargo
+/sdmc
+*.o
+*.elf
+*.nro
+*.ppm
