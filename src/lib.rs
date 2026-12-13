@@ -12,6 +12,7 @@ pub mod mem;
 #[cfg(all(target_arch = "aarch64", any(target_os = "linux", target_os = "android")))]
 pub mod nce;
 pub mod nro;
+pub mod nso;
 pub mod services;
 #[cfg(target_os = "android")]
 mod android;
@@ -62,7 +63,32 @@ pub fn boot(file: &[u8], name: &str, nce: bool) -> Result<(kernel::Kernel, mem::
     }
     let mut mem = mem::Memory::new();
     mem.fixed = nce;
-    let loaded = nro::load(file, &mut mem, IMAGE_BASE)?;
+    // Executable: NRO (homebrew), NSO (single module) or PFS0 ExeFS / NSP-style container of NSOs.
+    let mut modules: Vec<nro::Loaded> = Vec::new();
+    let is_nro = file.len() > 0x14 && &file[0x10..0x14] == b"NRO0";
+    if is_nro {
+        modules.push(nro::load(file, &mut mem, IMAGE_BASE)?);
+    } else if file.starts_with(b"NSO0") {
+        modules.push(nso::load(file, &mut mem, IMAGE_BASE)?);
+    } else if file.starts_with(b"PFS0") {
+        let files = nso::pfs0(file)?;
+        let mut base = IMAGE_BASE;
+        for want in ["rtld", "main", "subsdk0", "subsdk1", "subsdk2", "subsdk3", "subsdk4", "subsdk5", "subsdk6", "subsdk7", "subsdk8", "subsdk9", "sdk"] {
+            if let Some((_, data)) = files.iter().find(|(n, _)| n == want) {
+                let l = nso::load(data, &mut mem, base)?;
+                eprintln!("[load] {want} at {base:#x}..{:#x}", l.image_end);
+                base = (l.image_end + 0x100_0000) & !0xFFFFF; // room for NCE trampolines
+                modules.push(l);
+            }
+        }
+        if modules.is_empty() {
+            let names: Vec<&str> = files.iter().map(|(n, _)| n.as_str()).collect();
+            return Err(format!("PFS0 has no NSO modules (files: {names:?}); encrypted NCA-based NSPs need keys and are not supported yet"));
+        }
+    } else {
+        return Err("unknown executable format (expected NRO, NSO or PFS0/ExeFS)".into());
+    }
+    let loaded = nro::Loaded { entry: modules[0].entry, image_end: modules.last().unwrap().image_end, text: modules[0].text };
     mem.map(STACK_TOP - STACK_SIZE as u64, STACK_SIZE);
     mem.map(STUBS, 0x1000);
     mem.write_n(STUBS, 4, 0xD400_00E1).unwrap(); // svc #0x7
@@ -91,15 +117,23 @@ pub fn boot(file: &[u8], name: &str, nce: bool) -> Result<(kernel::Kernel, mem::
     cfg.extend(entry(ENTRY_APPLET_TYPE, 0 /* Application */, 0));
     cfg.extend(entry(ENTRY_END, 0, 0));
     mem.write(CONFIG_BASE, &cfg).unwrap();
-    k.threads[0].cpu.x[0] = CONFIG_BASE;
+    if is_nro {
+        k.threads[0].cpu.x[0] = CONFIG_BASE;
+    } else {
+        k.threads[0].cpu.x[0] = 0;
+        k.threads[0].cpu.x[1] = main_handle as u64;
+    }
 
     #[cfg(all(target_arch = "aarch64", any(target_os = "linux", target_os = "android")))]
     if nce {
-        let sites = nce::count_sites(&mut mem, loaded.text.0, loaded.text.1);
-        let tramp_len = ((sites + 4) * nce::TRAMP_SLOT + 0xFFF) & !0xFFF;
-        let tramp = (loaded.image_end + 0xFFFF) & !0xFFFF; // 64 KiB aligned for 16 KiB host pages
-        mem.map(tramp, tramp_len as usize);
-        let n = nce::patch(&mut mem, loaded.text.0, loaded.text.1, tramp, tramp_len)?;
+        let mut n = 0;
+        for m in &modules {
+            let sites = nce::count_sites(&mut mem, m.text.0, m.text.1);
+            let tramp_len = ((sites + 4) * nce::TRAMP_SLOT + 0xFFF) & !0xFFF;
+            let tramp = (m.image_end + 0xFFFF) & !0xFFFF; // 64 KiB aligned for 16 KiB host pages
+            mem.map(tramp, tramp_len as usize);
+            n += nce::patch(&mut mem, m.text.0, m.text.1, tramp, tramp_len)?;
+        }
         nce::patch(&mut mem, STUBS, STUBS + 8, STUBS + 0x100, 0xF00)?;
         k.nce = true;
         eprintln!("[nce] patched {n} sites in {:#x}..{:#x}", loaded.text.0, loaded.text.1);

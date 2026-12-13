@@ -25,6 +25,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: for d in fptest threads gfxtest; do sh homebrew/build.sh homebrew/$d; done
+      - name: package as NSO and ExeFS (PFS0), like retail software
+        run: |
+          export PATH=/opt/devkitpro/tools/bin:$PATH
+          elf2nso homebrew/fptest/fptest.elf homebrew/fptest/fptest.nso
+          mkdir -p exefs && elf2nso homebrew/gfxtest/gfxtest.elf exefs/main
+          build_pfs0 exefs homebrew/gfxtest/gfxtest.pfs0
       - run: |
           [ -f /opt/devkitpro/libnx/lib/libdeko3d.a ] || dkp-pacman -S --noconfirm deko3d
           command -v uam || [ -x /opt/devkitpro/tools/bin/uam ] || dkp-pacman -S --noconfirm uam
@@ -35,7 +41,7 @@ jobs:
           LIBS=-ldeko3d sh homebrew/build.sh homebrew/cube
           LIBS=-ldeko3d sh homebrew/build.sh homebrew/shaderops
       - uses: actions/upload-artifact@v4
-        with: { name: homebrew, path: homebrew/*/*.nro }
+        with: { name: homebrew, path: "homebrew/*/*.nro\nhomebrew/*/*.nso\nhomebrew/*/*.pfs0" }
 
   e2e:
     needs: [emulator-linux, homebrew]
@@ -88,6 +94,8 @@ jobs:
           grep -q "read: hi from the host sd card" out.txt
           grep -q "PLUS pressed" out.txt
           grep -q "2+2=4" sdmc/written_by_switch.txt
+          $E homebrew/fptest/fptest.nso --headless | grep -q "strlen = 999"
+          $E homebrew/gfxtest/gfxtest.pfs0 --headless --frames 60 --press PLUS:50:52 | tee o.txt; grep -q "PLUS pressed" o.txt
           $E homebrew/gpuclear/gpuclear.nro --headless --frames 60 --press PLUS:30:32 --dump gpu.ppm 2>&1 | tee o.txt
           grep -q "deko3d shut down cleanly" o.txt
           $E homebrew/triangle/triangle.nro --headless --frames 10 --dump tri.ppm 2>&1 | tee o.txt
@@ -124,6 +132,8 @@ jobs:
             $E homebrew/gfxtest/gfxtest.nro --headless --frames 150 --press RIGHT:20:60 --press PLUS:140:142 $mode | tee o.txt
             grep -q "read: hi from the host sd card" o.txt
             grep -q "PLUS pressed" o.txt
+            $E homebrew/fptest/fptest.nso --headless $mode | grep -q "strlen = 999"
+            $E homebrew/gfxtest/gfxtest.pfs0 --headless --frames 60 --press PLUS:50:52 $mode | tee o.txt; grep -q "PLUS pressed" o.txt
             $E homebrew/gpuclear/gpuclear.nro --headless --frames 60 --press PLUS:30:32 $mode 2>&1 | tee o.txt
             grep -q "deko3d shut down cleanly" o.txt
             $E homebrew/triangle/triangle.nro --headless --frames 10 --dump tri.ppm $mode 2>&1 | tee o.txt

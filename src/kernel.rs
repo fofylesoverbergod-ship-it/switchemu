@@ -578,7 +578,7 @@ impl Kernel {
                     3 => Some(ALIAS_REGION.1),
                     4 => Some(HEAP_REGION.0),
                     5 => Some(HEAP_REGION.1),
-                    6 | 21 => Some(0x1_0000_0000),
+                    6 | 21 => Some(0x1000_0000), // 256 MiB for the application (libnx NSOs size their heap from this)
                     7 | 22 => Some(self.heap_size as u64 + 0x100_0000),
                     8 | 9 | 10 | 16 | 17 | 20 => Some(0),
                     11 => Some(0x1234_5678_9ABC_DEF0u64.wrapping_mul(id1 + 1) ^ self.ticks),
