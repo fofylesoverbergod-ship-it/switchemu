@@ -315,7 +315,7 @@ impl Cpu {
                     let len = imms - immr + 1;
                     let f = (src >> immr) & if len == 64 { u64::MAX } else { (1u64 << len) - 1 };
                     match opc {
-                        0 => (sext(f, len) as u64),
+                        0 => sext(f, len) as u64,
                         1 => (mask(self.r(rd)) & !(if len == 64 { u64::MAX } else { (1u64 << len) - 1 })) | f,
                         _ => f,
                     }

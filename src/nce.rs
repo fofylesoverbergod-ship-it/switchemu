@@ -232,11 +232,9 @@ pub fn patch(mem: &mut Memory, start: u64, end: u64, tramp: u64, tramp_len: u64)
             if slot + TRAMP_SLOT > tramp + tramp_len {
                 return Err("NCE: trampoline area full".into());
             }
-            if let Some(last) = c.last_mut() {
-                if *last == 0 {
-                    let at = slot + 4 * (c.len() as u64 - 1);
-                    *last = b(at, a + 4);
-                }
+            let n = c.len();
+            if c[n - 1] == 0 {
+                c[n - 1] = b(slot + 4 * (n as u64 - 1), a + 4); // branch back after the patched instruction
             }
             for (k, word) in c.iter().enumerate() {
                 mem.write_n(slot + 4 * k as u64, 4, *word as u64).unwrap();
