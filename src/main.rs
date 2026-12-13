@@ -93,7 +93,8 @@ fn main() {
             }
         }
         k.buttons = b;
-        max_frames.map_or(true, |m| vsyncs < m)
+        // keep going until the guest has shown at least one frame (slow software rendering in real-time NCE mode)
+        max_frames.map_or(true, |m| vsyncs < m || (k.gfx.frames == 0 && vsyncs < m + 6000))
     };
 
     let t0 = std::time::Instant::now();
