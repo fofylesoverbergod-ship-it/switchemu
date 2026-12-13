@@ -67,7 +67,7 @@ jobs:
           for mode in "" "--nce"; do
             echo "=== mode: ${mode:-interpreter} ==="
             $E homebrew/fptest/fptest.nro --headless $mode | tee o.txt; grep -q "strlen = 999" o.txt
-            $E homebrew/threads/threads.nro --headless $mode | tee o.txt; grep -q "counter = 4000" o.txt
+            $E homebrew/threads/threads.nro --headless $mode | tee o.txt; grep -q "counter = 4000" o.txt; grep -qE "sleep 1ms took 19[0-9]{3} ticks" o.txt
             rm -rf sdmc; mkdir -p sdmc && echo "hi from the host sd card" > sdmc/hello.txt
             $E homebrew/gfxtest/gfxtest.nro --headless --frames 150 --press RIGHT:20:60 --press PLUS:140:142 $mode | tee o.txt
             grep -q "read: hi from the host sd card" o.txt

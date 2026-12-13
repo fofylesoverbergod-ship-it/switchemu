@@ -27,6 +27,7 @@ pub struct Gfx {
     pub frame: Vec<u32>, // 0RGB, SCREEN_W x SCREEN_H
     pub frames: u64,
     pub dirty: bool,
+    pub present_wait: bool,
     pub nv_fds: HashMap<u32, String>,
     next_fd: u32,
 }
@@ -113,6 +114,7 @@ impl Gfx {
                 // QUEUE_BUFFER(slot, input) -> QueueBufferOutput, status
                 let slot = rd32(p, args) as i32;
                 self.present(mem, slot);
+                self.present_wait = true;
                 qbo(&mut out);
                 out.push(0);
             }

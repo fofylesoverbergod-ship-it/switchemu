@@ -29,6 +29,9 @@ pub struct Ctx {
     host_d: [u64; 8],
     _pad: u64,
     pub q: [u128; 32],
+    /// Guest tick = umulh(host_cntvct, cnt_mul) + cnt_off  (host counter rescaled to 19.2 MHz).
+    pub cnt_mul: u64,
+    pub cnt_off: u64,
 }
 
 const _: () = {
@@ -45,6 +48,8 @@ const _: () = {
     assert!(offset_of!(Ctx, host_gpr) == 0x148);
     assert!(offset_of!(Ctx, host_d) == 0x1A8);
     assert!(offset_of!(Ctx, q) == 0x1F0);
+    assert!(offset_of!(Ctx, cnt_mul) == 0x3F0);
+    assert!(offset_of!(Ctx, cnt_off) == 0x3F8);
 };
 
 global_asm!(
@@ -220,11 +225,21 @@ pub fn patch(mem: &mut Memory, start: u64, end: u64, tramp: u64, tramp_len: u64)
             // msr tpidr_el0, xt  ->  ctx.tpidr = xt
             let s = if t == 16 { 17 } else { 16 };
             Some(vec![0xF81F_0FE0 | s, 0xD53B_D040 | s, str_(t, s, 0x128), 0xF841_07E0 | s, 0])
-        } else if w & 0xFFFF_FFE0 == 0xD53B_E020 {
-            // mrs xt, cntpct_el0 -> cntvct_el0 (in place)
-            mem.write_n(a, 4, (0xD53B_E040 | t) as u64).unwrap();
-            count += 1;
-            None
+        } else if (w & 0xFFFF_FFE0 == 0xD53B_E020 || w & 0xFFFF_FFE0 == 0xD53B_E040) && t != 31 {
+            // mrs xt, cntpct_el0 / cntvct_el0 -> guest ticks: umulh(cntvct, ctx.cnt_mul) + ctx.cnt_off
+            let s = if t == 16 { 17 } else { 16 };
+            Some(vec![
+                0xF81F_0FE0 | s,             // str xs, [sp, #-16]!
+                0xD53B_D040 | s,             // mrs xs, tpidr_el0  (ctx)
+                ldr_(s, s, 0x3F0),           // xs = cnt_mul
+                0xD53B_E040 | t,             // mrs xt, cntvct_el0
+                0x9BC0_7C00 | s << 16 | t << 5 | t, // umulh xt, xt, xs
+                0xD53B_D040 | s,             // mrs xs, tpidr_el0
+                ldr_(s, s, 0x3F8),           // xs = cnt_off
+                0x8B00_0000 | s << 16 | t << 5 | t, // add xt, xt, xs
+                0xF841_07E0 | s,             // ldr xs, [sp], #16
+                0,                           // b back
+            ])
         } else {
             None
         };
@@ -256,7 +271,9 @@ pub fn count_sites(mem: &mut Memory, start: u64, end: u64) -> u64 {
     let mut a = start;
     while a + 4 <= end {
         let w = mem.read_n(a, 4).unwrap_or(0) as u32;
-        if w & 0xFFE0_001F == 0xD400_0001 || w & 0xFFFF_FFC0 == 0xD53B_D040 || w & 0xFFFF_FFE0 == 0xD51B_D040 {
+        if w & 0xFFE0_001F == 0xD400_0001 || w & 0xFFFF_FFC0 == 0xD53B_D040 || w & 0xFFFF_FFE0 == 0xD51B_D040
+            || w & 0xFFFF_FFC0 == 0xD53B_E000
+        {
             n += 1;
         }
         a += 4;
@@ -284,6 +301,15 @@ pub fn counter() -> u64 {
     let v: u64;
     unsafe { asm!("isb", "mrs {}, cntvct_el0", out(reg) v) };
     v
+}
+
+/// 0.64 fixed-point factor converting host counter ticks to 19.2 MHz guest ticks.
+pub fn tick_mul(freq: u64) -> u64 {
+    if freq <= crate::kernel::TICK_HZ { u64::MAX } else { ((crate::kernel::TICK_HZ as u128) << 64).div_euclid(freq as u128) as u64 }
+}
+
+pub fn scale(cnt: u64, mul: u64) -> u64 {
+    ((cnt as u128 * mul as u128) >> 64) as u64
 }
 
 pub fn counter_freq() -> u64 {

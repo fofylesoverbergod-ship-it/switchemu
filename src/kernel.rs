@@ -304,13 +304,16 @@ impl Kernel {
         if self.vsync_event == 0 {
             self.vsync_event = self.new_handle(Obj::Event(false));
         }
-        let freq = nce::counter_freq();
-        let start = nce::counter();
+        let mul = nce::tick_mul(nce::counter_freq());
+        let start = nce::scale(nce::counter(), mul);
         let mut skew = 0u64; // virtual time skipped while all threads were blocked
         let mut ctx = nce::Ctx::new();
+        ctx.cnt_mul = mul;
         loop {
-            let real = ((nce::counter() - start) as u128 * TICK_HZ as u128 / freq as u128) as u64;
+            let real = nce::scale(nce::counter(), mul) - start;
             self.ticks = self.ticks.max(real + skew);
+            // Guest reads of the counter see the same clock as the kernel.
+            ctx.cnt_off = (self.ticks).wrapping_sub(nce::scale(nce::counter(), mul));
             if self.ticks >= self.next_vsync {
                 self.next_vsync = self.ticks + TICK_HZ / 60;
                 if let Some(Obj::Event(s)) = self.handles.get_mut(&self.vsync_event) {
@@ -339,7 +342,11 @@ impl Kernel {
             }
             let cur = self.cur;
             self.threads[cur].cpu.cntpct = self.ticks;
+            ctx.cnt_off = self.ticks.wrapping_sub(nce::scale(nce::counter(), mul));
             let id = nce::run(&mut ctx, &mut self.threads[cur].cpu);
+            let now = nce::scale(nce::counter(), mul).wrapping_add(ctx.cnt_off);
+            self.ticks = self.ticks.max(now);
+            skew = self.ticks.saturating_sub(nce::scale(nce::counter(), mul) - start);
             self.svc_calls += 1;
             let mut cpu = std::mem::replace(&mut self.threads[cur].cpu, Cpu::new());
             let r = self.svc(id, &mut cpu, mem);
@@ -535,6 +542,11 @@ impl Kernel {
             0x21 => {
                 let tls = cpu.tpidrro;
                 cpu.x[0] = ipc::handle(self, mem, tls, x[0] as u32)?;
+                if std::mem::take(&mut self.gfx.present_wait) {
+                    // Like the real display queue: a queued frame holds the producer until the next vsync.
+                    self.threads[cur].state = TState::Sleeping(self.next_vsync);
+                    return Ok(After::Yield);
+                }
             }
             0x24 => { cpu.x[0] = OK; cpu.x[1] = 0x51; }
             0x25 => {
