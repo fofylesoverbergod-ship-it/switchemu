@@ -935,13 +935,17 @@ impl crate::shader::Cbuf for CbufReader<'_> {
         let bpp: u64 = match fmt { 0x08 | 0x09 | 0x0D | 0x0F | 0x0C => 4, 0x1D => 1, 0x15 | 0x18 | 0x1E => 2, 0x01 => 16, 0x02 | 0x05 => 8, _ => 4 };
         let bh = 1u64 << ((th[3] >> 3) & 7);
         let pitch = ((th[3] & 0xFFFF) as u64) << 5;
-        let gobs_x = (w as u64 * bpp).div_ceil(64);
+        let bc = crate::bcn::block_bytes(fmt);
+        let bpp = bc.unwrap_or(bpp);
+        let gobs_x = (if bc.is_some() { (w as u64).div_ceil(4) } else { w as u64 } * bpp).div_ceil(64);
         let wrap = |c: i64, n: i64, mode: u32| -> i64 {
             match mode { 0 => c.rem_euclid(n), 1 => { let m = c.rem_euclid(2 * n); if m < n { m } else { 2 * n - 1 - m } }, _ => c.clamp(0, n - 1) }
         };
         let (wu, wv) = (sh[0] & 7, (sh[0] >> 3) & 7);
         let texel = |gpu: &Gpu, mem: &mut Memory, x: i64, y: i64| -> [f32; 4] {
             let (x, y) = (wrap(x, w, wu) as u64, wrap(y, h, wv) as u64);
+            let (fx, fy) = (x, y);
+            let (x, y) = if bc.is_some() { (x / 4, y / 4) } else { (x, y) };
             let off = if version == 3 || version == 4 {
                 let xb = x * bpp;
                 (y / (8 * bh)) * gobs_x * bh * 512 + (xb / 64) * bh * 512 + ((y % (8 * bh)) / 8) * 512
@@ -950,6 +954,12 @@ impl crate::shader::Cbuf for CbufReader<'_> {
                 y * pitch + x * bpp
             };
             let Some(c) = gpu.translate(addr + off) else { return [0.0; 4] };
+            if bc.is_some() {
+                let mut blk = [0u8; 16];
+                if mem.read(c, &mut blk[..bpp as usize]).is_err() { return [0.0; 4]; }
+                let px = crate::bcn::decode(fmt, &blk)[((fy % 4) * 4 + fx % 4) as usize];
+                return px.map(|v| v as f32 / 255.0);
+            }
             let raw = mem.read_n(c, bpp.min(8) as usize).unwrap_or(0);
             match fmt {
                 0x08 | 0x09 => [0, 8, 16, 24].map(|s| ((raw >> s) & 0xFF) as f32 / 255.0),

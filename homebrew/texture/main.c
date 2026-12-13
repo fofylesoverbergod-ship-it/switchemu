@@ -19,6 +19,9 @@ static const Vertex verts[4] = {
     { { -0.5f,  0.5f }, { 0, 0 } }, { { -0.5f, -0.5f }, { 0, 1 } },
     { {  0.5f,  0.5f }, { 1, 0 } }, { {  0.5f, -0.5f }, { 1, 1 } },
 };
+#ifndef TEX_BC
+#define TEX_BC 0
+#endif
 #define TEX_W 64
 #define TEX_H 64
 
@@ -65,7 +68,14 @@ int main(int argc, char **argv) {
 
     // texture: 4 quadrants (red, green / blue, white), uploaded with a GPU copy
     DkImageLayoutMaker tm; dkImageLayoutMakerDefaults(&tm, dev);
-    tm.format = DkImageFormat_RGBA8_Unorm; tm.dimensions[0] = TEX_W; tm.dimensions[1] = TEX_H;
+#if TEX_BC == 1
+    tm.format = DkImageFormat_RGBA_BC1;
+#elif TEX_BC == 7
+    tm.format = DkImageFormat_RGBA_BC7_Unorm;
+#else
+    tm.format = DkImageFormat_RGBA8_Unorm;
+#endif
+    tm.dimensions[0] = TEX_W; tm.dimensions[1] = TEX_H;
     DkImageLayout tl; dkImageLayoutInitialize(&tl, &tm);
     DkMemBlockMaker tmm; dkMemBlockMakerDefaults(&tmm, dev, (dkImageLayoutGetSize(&tl) + 0xFFFF) & ~0xFFFF);
     tmm.flags = DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image;
@@ -75,8 +85,32 @@ int main(int argc, char **argv) {
     sm2.flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached;
     DkMemBlock staging = dkMemBlockCreate(&sm2);
     uint32_t *px = dkMemBlockGetCpuAddr(staging);
+#if TEX_BC
+    // same quadrants, as 4x4 blocks: each block is one solid colour
+    for (int by = 0; by < TEX_H / 4; by++) for (int bx = 0; bx < TEX_W / 4; bx++) {
+        int q = (by < TEX_H / 8 ? 0 : 2) + (bx < TEX_W / 8 ? 0 : 1); // 0 red, 1 green, 2 blue, 3 white
+#if TEX_BC == 1
+        static const uint16_t c565[4] = { 0xF800, 0x07E0, 0x001F, 0xFFFF };
+        uint32_t *blk = px + (by * (TEX_W / 4) + bx) * 2;
+        blk[0] = c565[q] | (uint32_t)c565[q] << 16; // c0 == c1, all indices 0
+        blk[1] = 0;
+#else
+        // BC7 mode 5: rotation 0, RGB 7-bit endpoints, alpha 8-bit, all indices 0
+        static const uint8_t rgb[4][3] = { {127,0,0}, {0,127,0}, {0,0,127}, {127,127,127} };
+        uint8_t *blk = (uint8_t*)px + (by * (TEX_W / 4) + bx) * 16;
+        memset(blk, 0, 16);
+        int pos = 0;
+        #define PUT(n, v) do { for (int i_ = 0; i_ < (n); i_++, pos++) if (((v) >> i_) & 1) blk[pos / 8] |= 1 << (pos % 8); } while (0)
+        PUT(6, 1 << 5); PUT(2, 0);
+        for (int c = 0; c < 3; c++) { PUT(7, rgb[q][c]); PUT(7, rgb[q][c]); }
+        PUT(8, 255); PUT(8, 255);
+        #undef PUT
+#endif
+    }
+#else
     for (int y = 0; y < TEX_H; y++) for (int x = 0; x < TEX_W; x++)
         px[y * TEX_W + x] = y < TEX_H / 2 ? (x < TEX_W / 2 ? 0xFF0000FF : 0xFF00FF00) : (x < TEX_W / 2 ? 0xFFFF0000 : 0xFFFFFFFF);
+#endif
     // descriptors
     DkMemBlockMaker dmm; dkMemBlockMakerDefaults(&dmm, dev, 0x1000);
     dmm.flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached;

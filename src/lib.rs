@@ -16,6 +16,7 @@ pub mod nso;
 pub mod crypto;
 pub mod nca;
 pub mod xci;
+pub mod bcn;
 pub mod services;
 #[cfg(target_os = "android")]
 mod android;

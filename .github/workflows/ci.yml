@@ -40,6 +40,8 @@ jobs:
           LIBS=-ldeko3d sh homebrew/build.sh homebrew/triangle
           LIBS=-ldeko3d sh homebrew/build.sh homebrew/depth
           LIBS=-ldeko3d sh homebrew/build.sh homebrew/texture
+          LIBS=-ldeko3d sh homebrew/build.sh homebrew/texbc1
+          LIBS=-ldeko3d sh homebrew/build.sh homebrew/texbc7
           LIBS=-ldeko3d sh homebrew/build.sh homebrew/cube
           LIBS=-ldeko3d sh homebrew/build.sh homebrew/shaderops
       - uses: actions/upload-artifact@v4
@@ -76,8 +78,10 @@ jobs:
           test "$(px tri.ppm 640,100 200,640 1100,640 100,100)" = "[242, 6, 6] [3, 235, 16] [3, 11, 241] [26, 26, 26]"
           $E homebrew/depth/depth.nro --headless --frames 5 --dump d.ppm $V 2>&1 | grep -E "vk|vulkan" || true
           test "$(px d.ppm 640,250 560,500 640,650)" = "[0, 0, 255] [255, 0, 0] [0, 255, 0]"
-          $E homebrew/texture/texture.nro --headless --frames 4 --dump t.ppm $V 2>&1 | grep -E "vk|vulkan" || true
-          test "$(px t.ppm 450,250 800,250 450,450 800,450)" = "[255, 0, 0] [0, 255, 0] [0, 0, 255] [255, 255, 255]"
+          for t in texture texbc1 texbc7; do
+            $E homebrew/$t/$t.nro --headless --frames 4 --dump t.ppm $V 2>&1 | grep -E "vk|vulkan" || true
+            test "$(px t.ppm 450,250 800,250 450,450 800,450)" = "[255, 0, 0] [0, 255, 0] [0, 0, 255] [255, 255, 255]"
+          done
           $E homebrew/cube/cube.nro --headless --frames 4 --dump c.ppm $V 2>&1 | grep -E "vk|vulkan" || true
           test "$(px c.ppm 100,100 640,360)" = "[141, 141, 141] [45, 181, 255]"
           $E homebrew/shaderops/shaderops.nro --headless --frames 2 --dump s.ppm $V 2>&1 | grep -E "vk|vulkan" || true
@@ -103,8 +107,10 @@ jobs:
           grep -q "deko3d shut down cleanly" o.txt
           $E homebrew/triangle/triangle.nro --headless --frames 10 --dump tri.ppm 2>&1 | tee o.txt
           grep -qE "[1-9][0-9]* draws" o.txt
-          $E homebrew/texture/texture.nro --headless --frames 4 --dump t.ppm 2>&1 | tee o.txt
-          python3 -c "import sys;d=open('t.ppm','rb').read();i=d.index(b'255\\n')+4;px=lambda x,y:list(d[i+3*(y*1280+x):][:3]);q=[px(450,250),px(800,250),px(450,450),px(800,450)];print(q);sys.exit(0 if q==[[255,0,0],[0,255,0],[0,0,255],[255,255,255]] else 1)"
+          for t in texture texbc1 texbc7; do
+            $E homebrew/$t/$t.nro --headless --frames 4 --dump t.ppm 2>&1 | tee o.txt
+            python3 -c "import sys;d=open('t.ppm','rb').read();i=d.index(b'255\\n')+4;px=lambda x,y:list(d[i+3*(y*1280+x):][:3]);q=[px(450,250),px(800,250),px(450,450),px(800,450)];print(q);sys.exit(0 if q==[[255,0,0],[0,255,0],[0,0,255],[255,255,255]] else 1)"
+          done
           $E homebrew/cube/cube.nro --headless --frames 4 --dump c.ppm 2>&1 | tee o.txt
           python3 -c "import sys;d=open('c.ppm','rb').read();i=d.index(b'255\\n')+4;px=lambda x,y:list(d[i+3*(y*1280+x):][:3]);o,c=px(100,100),px(640,360);print(o,c);sys.exit(0 if all(abs(v-141)<4 for v in o) and c[2]>200 and c[1]>100 and c[0]<120 else 1)"
           $E homebrew/shaderops/shaderops.nro --headless --frames 2 --dump s.ppm 2>&1 | tee o.txt
@@ -141,8 +147,10 @@ jobs:
             $E homebrew/gpuclear/gpuclear.nro --headless --frames 60 --press PLUS:30:32 $mode 2>&1 | tee o.txt
             grep -q "deko3d shut down cleanly" o.txt
             $E homebrew/triangle/triangle.nro --headless --frames 10 --dump tri.ppm $mode 2>&1 | tee o.txt
-            $E homebrew/texture/texture.nro --headless --frames 4 --dump t.ppm $mode 2>&1 | tee o.txt
-            python3 -c "import sys;d=open('t.ppm','rb').read();i=d.index(b'255\\n')+4;px=lambda x,y:list(d[i+3*(y*1280+x):][:3]);q=[px(450,250),px(800,250),px(450,450),px(800,450)];print(q);sys.exit(0 if q==[[255,0,0],[0,255,0],[0,0,255],[255,255,255]] else 1)"
+            for t in texture texbc1 texbc7; do
+              $E homebrew/$t/$t.nro --headless --frames 4 --dump t.ppm $mode 2>&1 | tee o.txt
+              python3 -c "import sys;d=open('t.ppm','rb').read();i=d.index(b'255\\n')+4;px=lambda x,y:list(d[i+3*(y*1280+x):][:3]);q=[px(450,250),px(800,250),px(450,450),px(800,450)];print(q);sys.exit(0 if q==[[255,0,0],[0,255,0],[0,0,255],[255,255,255]] else 1)"
+            done
             $E homebrew/cube/cube.nro --headless --frames 4 --dump c.ppm $mode 2>&1 | tee o.txt
             python3 -c "import sys;d=open('c.ppm','rb').read();i=d.index(b'255\\n')+4;px=lambda x,y:list(d[i+3*(y*1280+x):][:3]);o,c=px(100,100),px(640,360);print(o,c);sys.exit(0 if all(abs(v-141)<4 for v in o) and c[2]>200 and c[1]>100 and c[0]<120 else 1)"
             $E homebrew/shaderops/shaderops.nro --headless --frames 2 --dump s.ppm $mode 2>&1 | tee o.txt
