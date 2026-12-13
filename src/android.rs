@@ -25,7 +25,7 @@ pub fn log(s: &str) {
 fn run(path: String, sdmc: String, nce: bool) {
     // keys (prod.keys / title.keys) are looked up in the emulated SD card folder too
     if std::env::var_os("SWITCHEMU_KEYS").is_none() { unsafe { std::env::set_var("SWITCHEMU_KEYS", &sdmc) }; }
-    let data = match crate::nca::read_executable(std::path::Path::new(&path)) {
+    let (data, romfs) = match crate::nca::load_game(std::path::Path::new(&path)) {
         Ok(d) => d,
         Err(e) => return log(&format!("[emu] cannot load {path}: {e}\n")),
     };
@@ -34,6 +34,7 @@ fn run(path: String, sdmc: String, nce: bool) {
         Ok(v) => v,
         Err(e) => return log(&format!("[emu] load error: {e}\n")),
     };
+    k.romfs = romfs;
     k.sdmc_root = sdmc.into();
     let _ = std::fs::create_dir_all(&k.sdmc_root);
     log(&format!("[emu] started {name} ({})\n", if nce { "native NCE" } else { "interpreter" }));

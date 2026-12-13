@@ -74,6 +74,8 @@ pub struct Kernel {
     pub buttons: u64,
     pub sampling: u64,
     pub sdmc_root: std::path::PathBuf,
+    /// The running title's RomFS (fsOpenDataStorageByCurrentProcess).
+    pub romfs: Option<Box<dyn crate::nca::Storage>>,
     pub dir_pos: HashMap<u32, usize>,
     pub vsync_event: u32,
     next_vsync: u64,
@@ -119,6 +121,7 @@ impl Kernel {
             buttons: 0,
             sampling: 0,
             sdmc_root: std::path::PathBuf::from("sdmc"),
+            romfs: None,
             dir_pos: HashMap::new(),
             vsync_event: 0,
             next_vsync: 0,

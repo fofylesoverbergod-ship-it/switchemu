@@ -54,6 +54,9 @@ impl Reply {
         self.data.extend_from_slice(d);
         self
     }
+    pub fn err(code: u32) -> Self {
+        Reply { result: code, ..Reply::ok() }
+    }
     pub fn obj(mut self, kind: &str) -> Self {
         self.objects.push(kind.to_string());
         self

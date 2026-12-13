@@ -31,6 +31,8 @@ jobs:
           elf2nso homebrew/fptest/fptest.elf homebrew/fptest/fptest.nso
           mkdir -p exefs && elf2nso homebrew/gfxtest/gfxtest.elf exefs/main
           build_pfs0 exefs homebrew/gfxtest/gfxtest.pfs0
+          sh homebrew/build.sh homebrew/romfs && elf2nso homebrew/romfs/romfs.elf homebrew/romfs/romfs.nso
+          build_romfs homebrew/romfs/romfs homebrew/romfs/romfs.pfs0
       - run: |
           [ -f /opt/devkitpro/libnx/lib/libdeko3d.a ] || dkp-pacman -S --noconfirm deko3d
           command -v uam || [ -x /opt/devkitpro/tools/bin/uam ] || dkp-pacman -S --noconfirm uam
@@ -95,6 +97,7 @@ jobs:
           grep -q "PLUS pressed" out.txt
           grep -q "2+2=4" sdmc/written_by_switch.txt
           $E homebrew/fptest/fptest.nso --headless | grep -q "strlen = 999"
+          $E homebrew/romfs/romfs.nso --headless --frames 50 --romfs homebrew/romfs/romfs.pfs0 | tee o.txt; grep -q "checksum 89239558" o.txt; grep -q "hello from romfs" o.txt
           $E homebrew/gfxtest/gfxtest.pfs0 --headless --frames 60 --press PLUS:50:52 | tee o.txt; grep -q "PLUS pressed" o.txt
           $E homebrew/gpuclear/gpuclear.nro --headless --frames 60 --press PLUS:30:32 --dump gpu.ppm 2>&1 | tee o.txt
           grep -q "deko3d shut down cleanly" o.txt
@@ -133,6 +136,7 @@ jobs:
             grep -q "read: hi from the host sd card" o.txt
             grep -q "PLUS pressed" o.txt
             $E homebrew/fptest/fptest.nso --headless $mode | grep -q "strlen = 999"
+            $E homebrew/romfs/romfs.nso --headless --frames 50 --romfs homebrew/romfs/romfs.pfs0 $mode | tee o.txt; grep -q "checksum 89239558" o.txt
             $E homebrew/gfxtest/gfxtest.pfs0 --headless --frames 60 --press PLUS:50:52 $mode | tee o.txt; grep -q "PLUS pressed" o.txt
             $E homebrew/gpuclear/gpuclear.nro --headless --frames 60 --press PLUS:30:32 $mode 2>&1 | tee o.txt
             grep -q "deko3d shut down cleanly" o.txt

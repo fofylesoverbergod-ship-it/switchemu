@@ -5,11 +5,11 @@ mod win;
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 {
-        eprintln!("usage: switchemu <file.nro> [--ipc] [--trace] [--sdmc DIR] [--headless] [--frames N] [--dump out.ppm] [--press BTN:FROM:TO]... [--nce]");
+        eprintln!("usage: switchemu <file.nro> [--ipc] [--trace] [--sdmc DIR] [--headless] [--frames N] [--dump out.ppm] [--press BTN:FROM:TO]... [--nce] [--romfs romfs.bin] [--vulkan]");
         std::process::exit(2);
     }
     let trace = args.iter().any(|a| a == "--trace");
-    let file = switchemu::nca::read_executable(std::path::Path::new(&args[1])).unwrap_or_else(|e| {
+    let (file, romfs) = switchemu::nca::load_game(std::path::Path::new(&args[1])).unwrap_or_else(|e| {
         eprintln!("cannot load {}: {e}", args[1]);
         std::process::exit(1)
     });
@@ -30,6 +30,12 @@ fn main() {
     }
 
     let opt = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
+    k.romfs = romfs;
+    if let Some(p) = opt("--romfs") {
+        let f = std::fs::File::open(&p).unwrap_or_else(|e| { eprintln!("--romfs {p}: {e}"); std::process::exit(1) });
+        let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+        k.romfs = Some(Box::new(switchemu::nca::FileStorage(f, len)));
+    }
     if let Some(d) = opt("--sdmc") {
         k.sdmc_root = d.into();
     }

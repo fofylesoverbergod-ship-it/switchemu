@@ -115,7 +115,22 @@ pub fn dispatch(k: &mut Kernel, mem: &mut Memory, req: &Req) -> Result<Reply, St
         ("fsp-srv", 1) => Reply::ok(), // SetCurrentProcess
         ("fsp-srv", 18) => Reply::ok().obj("IFileSystem:sdmc"), // OpenSdCardFileSystem
         ("fsp-srv", 1003) => Reply::ok(), // DisableAutoSaveDataCreation
-        ("fsp-srv", 200) | ("fsp-srv", 202) | ("fsp-srv", 203) => Reply::ok().obj("IStorage"),
+        ("fsp-srv", 200) => {
+            // OpenDataStorageByCurrentProcess: the title's RomFS
+            if k.romfs.is_some() { Reply::ok().obj("IStorage:romfs") } else { Reply::err(0x7D402) } // fs: path not found
+        }
+        ("fsp-srv", 202) | ("fsp-srv", 203) => Reply::ok().obj("IStorage"),
+        ("IStorage:romfs", 0) => {
+            // Read(offset, size) into the out buffer
+            let (off, size) = (req.u64_at(0), req.u64_at(8) as usize);
+            let (addr, cap) = out_buf(req).ok_or("IStorage::Read without an out buffer")?;
+            let n = size.min(cap);
+            let mut buf = vec![0u8; n];
+            k.romfs.as_mut().unwrap().read(off, &mut buf)?;
+            mem.write(addr, &buf).map_err(|f| format!("IStorage::Read write fault {:#x}", f.0))?;
+            Reply::ok()
+        }
+        ("IStorage:romfs", 4) => Reply::ok().data(&k.romfs.as_ref().unwrap().size().to_le_bytes()),
 
         // ---- fs: sdmc mapped to a host folder ----
         ("IFileSystem:sdmc", c) => fs_cmd(k, mem, req, c)?,
