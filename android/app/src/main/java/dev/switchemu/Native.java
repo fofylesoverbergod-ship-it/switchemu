@@ -3,7 +3,8 @@ package dev.switchemu;
 /** JNI bridge to the Rust emulator core (libswitchemu.so). */
 final class Native {
     static { System.loadLibrary("switchemu"); }
-    static native boolean start(String nroPath, String sdmcDir);
+    /** nce = run guest code natively on the phone's ARM64 CPU (fast); false = interpreter (safe). */
+    static native boolean start(String nroPath, String sdmcDir, boolean nce);
     static native void stop();
     static native boolean isRunning();
     static native void setButtons(long buttons);

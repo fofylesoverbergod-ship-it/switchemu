@@ -5,6 +5,8 @@ pub mod hid;
 pub mod ipc;
 pub mod kernel;
 pub mod mem;
+#[cfg(all(target_arch = "aarch64", any(target_os = "linux", target_os = "android")))]
+pub mod nce;
 pub mod nro;
 pub mod services;
 #[cfg(target_os = "android")]
@@ -45,9 +47,17 @@ fn entry(key: u32, v0: u64, v1: u64) -> [u8; 24] {
     e
 }
 
+/// True when this build can run guest code natively (AArch64 Linux/Android host).
+pub const NCE_AVAILABLE: bool = cfg!(all(target_arch = "aarch64", any(target_os = "linux", target_os = "android")));
+
 /// Load an NRO and set up the process exactly like hbloader does. Returns the kernel and memory ready to run.
-pub fn boot(file: &[u8], name: &str) -> Result<(kernel::Kernel, mem::Memory), String> {
+/// With `nce`, guest memory is mapped at identical host addresses and the code is patched for native execution.
+pub fn boot(file: &[u8], name: &str, nce: bool) -> Result<(kernel::Kernel, mem::Memory), String> {
+    if nce && !NCE_AVAILABLE {
+        return Err("NCE needs an AArch64 Linux/Android host".into());
+    }
     let mut mem = mem::Memory::new();
+    mem.fixed = nce;
     let loaded = nro::load(file, &mut mem, IMAGE_BASE)?;
     mem.map(STACK_TOP - STACK_SIZE as u64, STACK_SIZE);
     mem.map(STUBS, 0x1000);
@@ -78,5 +88,16 @@ pub fn boot(file: &[u8], name: &str) -> Result<(kernel::Kernel, mem::Memory), St
     cfg.extend(entry(ENTRY_END, 0, 0));
     mem.write(CONFIG_BASE, &cfg).unwrap();
     k.threads[0].cpu.x[0] = CONFIG_BASE;
+
+    #[cfg(all(target_arch = "aarch64", any(target_os = "linux", target_os = "android")))]
+    if nce {
+        let sites = nce::count_sites(&mut mem, loaded.text.0, loaded.text.1);
+        let tramp_len = ((sites + 4) * nce::TRAMP_SLOT + 0xFFF) & !0xFFF;
+        mem.map(loaded.image_end, tramp_len as usize);
+        let n = nce::patch(&mut mem, loaded.text.0, loaded.text.1, loaded.image_end, tramp_len)?;
+        nce::patch(&mut mem, STUBS, STUBS + 8, STUBS + 0x100, 0xF00)?;
+        k.nce = true;
+        eprintln!("[nce] patched {n} sites in {:#x}..{:#x}", loaded.text.0, loaded.text.1);
+    }
     Ok((k, mem))
 }

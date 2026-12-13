@@ -79,6 +79,8 @@ pub struct Kernel {
     next_vsync: u64,
     sub_tick: u32,
     pub instructions: u64,
+    pub nce: bool,
+    pub svc_calls: u64,
 }
 
 /// Called by the run loop between time slices; returns false to stop emulation.
@@ -122,6 +124,8 @@ impl Kernel {
             next_vsync: 0,
             sub_tick: 0,
             instructions: 0,
+            nce: false,
+            svc_calls: 0,
         }
     }
 
@@ -289,6 +293,59 @@ impl Kernel {
                         break;
                     }
                 }
+            }
+        }
+    }
+
+    /// Native execution loop: each thread runs on the host CPU until its next SVC.
+    #[cfg(all(target_arch = "aarch64", any(target_os = "linux", target_os = "android")))]
+    pub fn run_nce(&mut self, mem: &mut Memory, hook: &mut FrameHook) -> Result<i32, String> {
+        use crate::nce;
+        if self.vsync_event == 0 {
+            self.vsync_event = self.new_handle(Obj::Event(false));
+        }
+        let freq = nce::counter_freq();
+        let start = nce::counter();
+        let mut skew = 0u64; // virtual time skipped while all threads were blocked
+        let mut ctx = nce::Ctx::new();
+        loop {
+            let real = ((nce::counter() - start) as u128 * TICK_HZ as u128 / freq as u128) as u64;
+            self.ticks = self.ticks.max(real + skew);
+            if self.ticks >= self.next_vsync {
+                self.next_vsync = self.ticks + TICK_HZ / 60;
+                if let Some(Obj::Event(s)) = self.handles.get_mut(&self.vsync_event) {
+                    *s = true;
+                }
+                if let Some(shm) = self.hid_shmem {
+                    self.sampling += 1;
+                    crate::hid::write_npad(mem, shm, self.sampling, self.buttons);
+                }
+                if !hook(self, mem) {
+                    return Ok(0);
+                }
+            }
+            let before = self.ticks;
+            let ok = self.schedule(mem);
+            skew += self.ticks - before;
+            if !ok {
+                if self.ticks >= self.next_vsync {
+                    continue;
+                }
+                if self.threads.iter().all(|t| t.state == TState::Exited) {
+                    return Ok(0);
+                }
+                let states: Vec<String> = self.threads.iter().map(|t| format!("{:?}@{:#x}", t.state, t.cpu.pc)).collect();
+                return Err(format!("deadlock: no runnable threads: {states:?}"));
+            }
+            let cur = self.cur;
+            self.threads[cur].cpu.cntpct = self.ticks;
+            let id = nce::run(&mut ctx, &mut self.threads[cur].cpu);
+            self.svc_calls += 1;
+            let mut cpu = std::mem::replace(&mut self.threads[cur].cpu, Cpu::new());
+            let r = self.svc(id, &mut cpu, mem);
+            self.threads[cur].cpu = cpu;
+            if let After::Exit(c) = r? {
+                return Ok(c);
             }
         }
     }

@@ -18,7 +18,9 @@ import java.io.InputStream;
 public class MainActivity extends Activity {
     private static final int PICK = 1;
     private EmuView view;
-    private Button open;
+    private Button open, openSafe;
+    private android.widget.LinearLayout menu;
+    private boolean nce = true;
 
     @Override
     protected void onCreate(Bundle b) {
@@ -26,15 +28,22 @@ public class MainActivity extends Activity {
         FrameLayout root = new FrameLayout(this);
         view = new EmuView(this);
         root.addView(view);
+        menu = new android.widget.LinearLayout(this);
+        menu.setOrientation(android.widget.LinearLayout.VERTICAL);
         open = new Button(this);
-        open.setText("Open .nro");
-        open.setOnClickListener(v -> pick());
-        root.addView(open, new FrameLayout.LayoutParams(
+        open.setText("Open .nro (fast, native)");
+        open.setOnClickListener(v -> { nce = true; pick(); });
+        openSafe = new Button(this);
+        openSafe.setText("Open .nro (safe, interpreter)");
+        openSafe.setOnClickListener(v -> { nce = false; pick(); });
+        menu.addView(open);
+        menu.addView(openSafe);
+        root.addView(menu, new FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.CENTER));
         setContentView(root);
         getWindow().getDecorView().setSystemUiVisibility(
             View.SYSTEM_UI_FLAG_FULLSCREEN | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);
-        open.setVisibility(Native.isRunning() ? View.GONE : View.VISIBLE);
+        menu.setVisibility(Native.isRunning() ? View.GONE : View.VISIBLE);
     }
 
     private void pick() {
@@ -66,8 +75,8 @@ public class MainActivity extends Activity {
             }
             File sdmc = getExternalFilesDir("sdmc");
             if (sdmc == null) sdmc = new File(getFilesDir(), "sdmc");
-            if (Native.start(dst.getAbsolutePath(), sdmc.getAbsolutePath())) {
-                open.setVisibility(View.GONE);
+            if (Native.start(dst.getAbsolutePath(), sdmc.getAbsolutePath(), nce)) {
+                menu.setVisibility(View.GONE);
             } else {
                 Toast.makeText(this, "emulator already running", Toast.LENGTH_SHORT).show();
             }

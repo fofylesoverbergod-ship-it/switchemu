@@ -22,19 +22,19 @@ pub fn log(s: &str) {
     }
 }
 
-fn run(path: String, sdmc: String) {
+fn run(path: String, sdmc: String, nce: bool) {
     let data = match std::fs::read(&path) {
         Ok(d) => d,
         Err(e) => return log(&format!("[emu] cannot read {path}: {e}\n")),
     };
     let name = std::path::Path::new(&path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let (mut k, mut mem) = match crate::boot(&data, &name) {
+    let (mut k, mut mem) = match crate::boot(&data, &name, nce) {
         Ok(v) => v,
         Err(e) => return log(&format!("[emu] load error: {e}\n")),
     };
     k.sdmc_root = sdmc.into();
     let _ = std::fs::create_dir_all(&k.sdmc_root);
-    log(&format!("[emu] started {name}\n"));
+    log(&format!("[emu] started {name} ({})\n", if nce { "native NCE" } else { "interpreter" }));
     let mut last = Instant::now();
     let mut hook = |k: &mut crate::kernel::Kernel, _m: &mut crate::mem::Memory| -> bool {
         k.buttons = BUTTONS.load(Ordering::Relaxed);
@@ -53,16 +53,21 @@ fn run(path: String, sdmc: String) {
         !STOP.load(Ordering::Relaxed)
     };
     let t0 = Instant::now();
-    match k.run(&mut mem, false, &mut hook) {
+    let result = if nce { k.run_nce(&mut mem, &mut hook) } else { k.run(&mut mem, false, &mut hook) };
+    match result {
         Ok(code) => log(&format!("[emu] exited with code {code}\n")),
         Err(e) => log(&format!("[emu] error: {e}\n")),
     }
     let secs = t0.elapsed().as_secs_f64();
-    log(&format!("[emu] {:.1} MIPS\n", k.instructions as f64 / secs / 1e6));
+    if nce {
+        log(&format!("[emu] {} SVCs in {:.1}s\n", k.svc_calls, secs));
+    } else {
+        log(&format!("[emu] {:.1} MIPS\n", k.instructions as f64 / secs / 1e6));
+    }
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_dev_switchemu_Native_start(mut env: JNIEnv, _c: JClass, path: JString, sdmc: JString) -> jboolean {
+pub extern "system" fn Java_dev_switchemu_Native_start(mut env: JNIEnv, _c: JClass, path: JString, sdmc: JString, nce: jboolean) -> jboolean {
     let path: String = match env.get_string(&path) { Ok(s) => s.into(), Err(_) => return 0 };
     let sdmc: String = match env.get_string(&sdmc) { Ok(s) => s.into(), Err(_) => return 0 };
     if RUNNING.swap(true, Ordering::SeqCst) {
@@ -70,7 +75,7 @@ pub extern "system" fn Java_dev_switchemu_Native_start(mut env: JNIEnv, _c: JCla
     }
     STOP.store(false, Ordering::SeqCst);
     let spawned = std::thread::Builder::new().name("emu".into()).stack_size(64 << 20).spawn(move || {
-        run(path, sdmc);
+        run(path, sdmc, nce != 0);
         RUNNING.store(false, Ordering::SeqCst);
     });
     if spawned.is_err() {

@@ -5,7 +5,7 @@ mod win;
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 {
-        eprintln!("usage: switchemu <file.nro> [--ipc] [--trace] [--sdmc DIR] [--headless] [--frames N] [--dump out.ppm] [--press BTN:FROM:TO]...");
+        eprintln!("usage: switchemu <file.nro> [--ipc] [--trace] [--sdmc DIR] [--headless] [--frames N] [--dump out.ppm] [--press BTN:FROM:TO]... [--nce]");
         std::process::exit(2);
     }
     let trace = args.iter().any(|a| a == "--trace");
@@ -15,7 +15,8 @@ fn main() {
     });
 
     let name = std::path::Path::new(&args[1]).file_name().unwrap().to_string_lossy().into_owned();
-    let (mut k, mut mem) = switchemu::boot(&file, &name).unwrap_or_else(|e| {
+    let nce = args.iter().any(|a| a == "--nce");
+    let (mut k, mut mem) = switchemu::boot(&file, &name, nce).unwrap_or_else(|e| {
         eprintln!("load error: {e}");
         std::process::exit(1)
     });
@@ -95,7 +96,13 @@ fn main() {
     };
 
     let t0 = std::time::Instant::now();
+    #[cfg(all(target_arch = "aarch64", any(target_os = "linux", target_os = "android")))]
+    let result = if nce { k.run_nce(&mut mem, &mut hook) } else { k.run(&mut mem, trace, &mut hook) };
+    #[cfg(not(all(target_arch = "aarch64", any(target_os = "linux", target_os = "android"))))]
     let result = k.run(&mut mem, trace, &mut hook);
+    if k.nce {
+        eprintln!("[emu] native execution: {} SVCs", k.svc_calls);
+    }
     let secs = t0.elapsed().as_secs_f64();
     eprintln!("[emu] {} instructions in {:.2}s = {:.1} MIPS", k.instructions, secs, k.instructions as f64 / secs / 1e6);
     eprintln!("[emu] frames presented by guest: {}", k.gfx.frames);

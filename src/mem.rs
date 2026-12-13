@@ -1,7 +1,46 @@
-// Guest memory: a list of mapped regions (flat byte buffers).
+// Guest memory: a list of mapped regions. Normally plain heap buffers; in NCE mode each region is
+// mmap'ed RWX at the identical host virtual address so guest code can run natively.
+use std::ops::{Deref, DerefMut};
+
+pub enum Backing {
+    Heap(Vec<u8>),
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    Fixed(*mut u8, usize),
+}
+
+impl Deref for Backing {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            Backing::Heap(v) => v,
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            Backing::Fixed(p, n) => unsafe { std::slice::from_raw_parts(*p, *n) },
+        }
+    }
+}
+
+impl DerefMut for Backing {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        match self {
+            Backing::Heap(v) => v,
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            Backing::Fixed(p, n) => unsafe { std::slice::from_raw_parts_mut(*p, *n) },
+        }
+    }
+}
+
+impl Drop for Backing {
+    fn drop(&mut self) {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if let Backing::Fixed(p, n) = *self {
+            unsafe { libc::munmap(p as *mut libc::c_void, n) };
+        }
+    }
+}
+
 pub struct Region {
     pub base: u64,
-    pub data: Vec<u8>,
+    pub data: Backing,
 }
 
 const DCACHE: usize = 1 << 12;
@@ -10,6 +49,7 @@ pub struct Memory {
     pub regions: Vec<Region>,
     last: [usize; 4], // recently used data regions, most recent first
     code: usize,      // region of the last instruction fetch
+    pub fixed: bool,  // map regions at identical host addresses (NCE)
     dcache: Vec<(u64, u32, u8)>, // direct-mapped decode cache: (pc, insn, class)
 }
 
@@ -18,7 +58,7 @@ pub struct Fault(pub u64);
 
 impl Memory {
     pub fn new() -> Self {
-        Memory { regions: Vec::new(), last: [0; 4], code: 0, dcache: vec![(u64::MAX, 0, 0); DCACHE] }
+        Memory { regions: Vec::new(), last: [0; 4], code: 0, fixed: false, dcache: vec![(u64::MAX, 0, 0); DCACHE] }
     }
 
     #[inline(always)]
@@ -38,7 +78,29 @@ impl Memory {
     }
 
     pub fn map(&mut self, base: u64, size: usize) {
-        self.regions.push(Region { base, data: vec![0; size] });
+        let data = if self.fixed { Self::map_fixed(base, size) } else { Backing::Heap(vec![0; size]) };
+        self.regions.push(Region { base, data });
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn map_fixed(base: u64, size: usize) -> Backing {
+        let len = (size + 0xFFF) & !0xFFF;
+        let p = unsafe {
+            libc::mmap(base as *mut libc::c_void, len, libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0)
+        };
+        if p as u64 != base {
+            if p != libc::MAP_FAILED {
+                unsafe { libc::munmap(p, len) };
+            }
+            panic!("NCE: cannot map guest memory at {base:#x} (+{size:#x}); host address already in use");
+        }
+        Backing::Fixed(p as *mut u8, size)
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    fn map_fixed(_base: u64, size: usize) -> Backing {
+        Backing::Heap(vec![0; size])
     }
 
     // Remove the region starting exactly at `base`; returns its bytes.
@@ -47,7 +109,7 @@ impl Memory {
         self.last = [0; 4];
         self.code = 0;
         self.dcache_flush();
-        Some(self.regions.remove(idx).data)
+        Some(self.regions.remove(idx).data.to_vec())
     }
 
     pub fn is_mapped(&self, addr: u64) -> bool {
@@ -60,7 +122,7 @@ impl Memory {
     }
 
     #[inline]
-    fn find(&mut self, addr: u64, len: usize) -> Result<(&mut Vec<u8>, usize), Fault> {
+    fn find(&mut self, addr: u64, len: usize) -> Result<(&mut [u8], usize), Fault> {
         for k in 0..4 {
             let i = self.last[k];
             if let Some(r) = self.regions.get(i) {

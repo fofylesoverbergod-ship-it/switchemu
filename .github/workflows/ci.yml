@@ -52,6 +52,28 @@ jobs:
           grep -q "PLUS pressed" out.txt
           grep -q "2+2=4" sdmc/written_by_switch.txt
 
+  nce-arm64:
+    needs: [homebrew]
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: homebrew, path: homebrew }
+      - run: cargo build --release
+      - name: run homebrew natively (NCE) and with the interpreter on arm64
+        run: |
+          set -e
+          E=target/release/switchemu
+          for mode in "" "--nce"; do
+            echo "=== mode: ${mode:-interpreter} ==="
+            $E homebrew/fptest/fptest.nro --headless $mode | tee o.txt; grep -q "strlen = 999" o.txt
+            $E homebrew/threads/threads.nro --headless $mode | tee o.txt; grep -q "counter = 4000" o.txt
+            rm -rf sdmc; mkdir -p sdmc && echo "hi from the host sd card" > sdmc/hello.txt
+            $E homebrew/gfxtest/gfxtest.nro --headless --frames 150 --press RIGHT:20:60 --press PLUS:140:142 $mode | tee o.txt
+            grep -q "read: hi from the host sd card" o.txt
+            grep -q "PLUS pressed" o.txt
+          done
+
   android:
     needs: [homebrew]
     runs-on: ubuntu-latest

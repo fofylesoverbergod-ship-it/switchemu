@@ -14,6 +14,9 @@ pub struct Cpu {
     pub v: bool,
     pub tpidrro: u64,
     pub cntpct: u64,
+    pub fpcr: u64,
+    pub fpsr: u64,
+    pub tpidr: u64,
     pub vr: [u128; 32],
 }
 
@@ -67,7 +70,7 @@ fn decode_bitmask(n: u32, imms: u32, immr: u32, is64: bool) -> Option<u64> {
 
 impl Cpu {
     pub fn new() -> Self {
-        Cpu { x: [0; 31], sp: 0, pc: 0, n: false, z: false, c: false, v: false, tpidrro: 0, cntpct: 0, vr: [0; 32] }
+        Cpu { x: [0; 31], sp: 0, pc: 0, n: false, z: false, c: false, v: false, tpidrro: 0, cntpct: 0, fpcr: 0, fpsr: 0, tpidr: 0, vr: [0; 32] }
     }
 
     // Register read where 31 = XZR.
