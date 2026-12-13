@@ -153,7 +153,7 @@ int main(int argc, char **argv) {
         rs.cullMode = DkFace_None; dkCmdBufBindRasterizerState(cb, &rs);
         cs.blendEnableMask = 1; dkCmdBufBindColorState(cb, &cs);
         DkBlendState bs; dkBlendStateDefaults(&bs);
-        bs.colorSrcFactor = DkBlendFactor_SrcAlpha; bs.colorDstFactor = DkBlendFactor_InvSrcAlpha;
+        // defaults: SrcAlpha, InvSrcAlpha
         dkCmdBufBindBlendStates(cb, 0, &bs, 1);
         dkCmdBufDraw(cb, DkPrimitive_TriangleStrip, 4, 1, 8, 0);
 
