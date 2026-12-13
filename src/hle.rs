@@ -412,6 +412,64 @@ pub fn dispatch(k: &mut Kernel, mem: &mut Memory, req: &Req) -> Result<Option<Re
             }
         }
 
+        // ---------------- audren ----------------
+        ("audren:u", 0) | ("audren:u", 3) => {
+            let p = &req.params;
+            let rate = u32::from_le_bytes(p[0..4].try_into().unwrap());
+            let voices = u32::from_le_bytes(p[16..20].try_into().unwrap()) as usize;
+            let ev = k.new_handle(Obj::Event(false));
+            k.audio.renderers.push(crate::audren::Renderer::new(ev, rate, voices));
+            Reply::ok().obj(&format!("IAudioRenderer:{}", k.audio.renderers.len() - 1))
+        }
+        ("audren:u", 1) => {
+            let voices = u32::from_le_bytes(req.params[16..20].try_into().unwrap()) as u64;
+            let size = (0x40000 + voices * 0x800 + 0xFFF) & !0xFFF;
+            Reply::ok().data(&size.to_le_bytes())
+        }
+        ("audren:u", 2) | ("audren:u", 4) => Reply::ok().obj("IAudioDevice"),
+        (o, c) if o.starts_with("IAudioRenderer:") => {
+            let id: usize = o[15..].parse().map_err(|_| "bad renderer id")?;
+            match c {
+                0 => Reply::ok().data(&k.audio.renderers[id].rate.to_le_bytes()),
+                1 => Reply::ok().data(&240u32.to_le_bytes()),
+                2 => Reply::ok().data(&24u32.to_le_bytes()),
+                3 => Reply::ok().data(&(if k.audio.renderers[id].started { 0u32 } else { 1 }).to_le_bytes()),
+                4 | 10 => {
+                    let inp = if c == 10 { crate::services::read_auto_in(mem, req, 0)? } else { read_in_buf(mem, req)? };
+                    let outs: Vec<(u64, usize)> = req.bufs.b.iter().chain(req.bufs.c.iter()).filter(|b| b.1 > 0).copied().collect();
+                    let (addr, cap) = outs.first().copied().ok_or("RequestUpdate without an output buffer")?;
+                    let o = k.audio.renderers[id].update(mem, &inp, cap)?;
+                    mem.write(addr, &o[..o.len().min(cap)]).map_err(|f| format!("audren out fault {:#x}", f.0))?;
+                    Reply::ok()
+                }
+                5 => { k.audio.renderers[id].started = true; Reply::ok() }
+                6 => { k.audio.renderers[id].started = false; Reply::ok() }
+                7 => {
+                    let mut r = Reply::ok();
+                    r.copy.push(k.audio.renderers[id].event);
+                    r
+                }
+                9 => Reply::ok().data(&100u32.to_le_bytes()),
+                _ => Reply::ok(),
+            }
+        }
+        ("IAudioDevice", 0) | ("IAudioDevice", 6) => {
+            let mut n = [0u8; 0x100];
+            n[..12].copy_from_slice(b"MainAudioOut");
+            write_out(mem, req, &n)?;
+            Reply::ok().data(&1u32.to_le_bytes())
+        }
+        ("IAudioDevice", 2) | ("IAudioDevice", 8) => Reply::ok().data(&1.0f32.to_le_bytes()),
+        ("IAudioDevice", 3) | ("IAudioDevice", 10) | ("IAudioDevice", 13) => {
+            let mut n = [0u8; 0x100];
+            n[..12].copy_from_slice(b"MainAudioOut");
+            write_out(mem, req, &n)?;
+            Reply::ok()
+        }
+        ("IAudioDevice", 4) | ("IAudioDevice", 11) | ("IAudioDevice", 12) => event(k, false),
+        ("IAudioDevice", 5) => Reply::ok().data(&2u32.to_le_bytes()),
+        ("IAudioDevice", _) => Reply::ok(),
+
         // ---------------- save data ----------------
         ("fsp-srv", 22) => Reply::ok(), // CreateSaveDataFileSystem
         ("fsp-srv", 51) | ("fsp-srv", 52) | ("fsp-srv", 53) => {

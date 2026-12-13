@@ -29,8 +29,9 @@ pub struct AudioOut {
 pub struct Audio {
     pub outs: Vec<AudioOut>,
     pub capture: Option<Vec<i16>>,
-    /// extra stereo frames mixed in this tick by other sources (audren)
+    /// extra stereo frames mixed in this tick by other sources
     pub mix: Vec<i32>,
+    pub renderers: Vec<crate::audren::Renderer>,
 }
 
 impl Audio {
@@ -44,6 +45,10 @@ impl Audio {
         let mut mix = std::mem::take(&mut self.mix);
         mix.resize(FRAMES_PER_VSYNC * 2, 0);
         let mut signal = Vec::new();
+        for r in &mut self.renderers {
+            r.render(mem, &mut mix, FRAMES_PER_VSYNC);
+            signal.push(r.event);
+        }
         for o in &mut self.outs {
             if !o.started { continue; }
             let ch = o.channels as usize;
@@ -77,7 +82,7 @@ impl Audio {
         if let Some(c) = &mut self.capture {
             c.extend_from_slice(&out);
         }
-        if self.outs.iter().any(|o| o.started) || out.iter().any(|&v| v != 0) {
+        if self.outs.iter().any(|o| o.started) || self.renderers.iter().any(|r| r.started) {
             let mut s = SINK.lock().unwrap();
             s.extend(out);
             while s.len() > SINK_MAX { s.pop_front(); }
