@@ -4,6 +4,8 @@ use crate::mem::Memory;
 
 /// Maxwell B 3D engine class.
 pub const MAXWELL_3D: u32 = 0xB197;
+/// Maxwell DMA copy engine class.
+pub const DMA_COPY: u32 = 0xB0B5;
 
 // 3D engine method indices (byte offset / 4).
 const RT0_ADDRESS_HIGH: usize = 0x200; // RenderTarget[i] at 0x800 + i*0x40 bytes
@@ -19,11 +21,13 @@ pub struct Gpu {
     /// Bound engine class per subchannel.
     subch: [u32; 8],
     regs3d: Vec<u32>,
+    regs_dma: Vec<u32>,
     pub syncpts: Vec<u32>,
     pub clears: u64,
     pub methods: u64,
     pub macros: u64,
     pub draws: u64,
+    pub copies: u64,
     /// Depth buffers kept host-side, keyed by zeta GPU address (one f32 per pixel).
     depth: std::collections::HashMap<u64, (usize, Vec<f32>)>,
     pub shader_errors: Vec<String>,
@@ -40,8 +44,8 @@ pub struct Gpu {
 
 impl Gpu {
     pub fn new() -> Self {
-        Gpu { maps: Vec::new(), next_va: 0x4_0000_0000, subch: [0; 8], regs3d: vec![0; 0x1000], syncpts: vec![0; 192],
-            clears: 0, methods: 0, macros: 0, draws: 0, depth: Default::default(), shader_errors: Vec::new(), cbufs: [[(0, 0); 18]; 5], log: false,
+        Gpu { maps: Vec::new(), next_va: 0x4_0000_0000, subch: [0; 8], regs3d: vec![0; 0x1000], regs_dma: vec![0; 0x800], syncpts: vec![0; 192],
+            clears: 0, methods: 0, macros: 0, draws: 0, copies: 0, depth: Default::default(), shader_errors: Vec::new(), cbufs: [[(0, 0); 18]; 5], log: false,
             mme_code: vec![0; 0x2000], mme_code_ptr: 0, mme_start: vec![0; 0x80], mme_start_ptr: 0, pending_macro: None }
     }
 
@@ -134,8 +138,14 @@ impl Gpu {
         if method < 0x40 {
             return; // host/FIFO methods (semaphores, syncpoint ops): completed immediately
         }
+        if self.subch[sub] == DMA_COPY {
+            if method < self.regs_dma.len() { self.regs_dma[method] = val; }
+            if self.log && std::env::var("GPU_TRACE").is_ok() { eprintln!("[dma] {:#06x} = {:#010x}", method * 4, val); }
+            if method == 0xC0 { self.dma_launch(mem, val); }
+            return;
+        }
         if self.subch[sub] != MAXWELL_3D {
-            return; // 2D, compute, copy, inline-to-memory engines: not yet
+            return; // 2D, compute, inline-to-memory engines: not yet
         }
         if method >= 0xE00 {
             // Macro call: even method starts a call (first parameter), odd method appends parameters.
@@ -340,6 +350,50 @@ impl Gpu {
             }
         }
         if let Some(z) = zbuf { if let Some(d) = cb.gpu.zeta() { *d = z; } }
+    }
+
+    fn dma_launch(&mut self, mem: &mut Memory, ctl: u32) {
+        let r = &self.regs_dma;
+        let src = ((r[0x100] as u64 & 0xFF) << 32) | r[0x101] as u64;
+        let dst = ((r[0x102] as u64 & 0xFF) << 32) | r[0x103] as u64;
+        let (pitch_in, pitch_out) = (r[0x104] as u64, r[0x105] as u64);
+        let multi = ctl & (1 << 9) != 0;
+        let mut len = r[0x106] as u64;
+        let lines = if multi { r[0x107] as u64 } else { 1 };
+        if ctl & (1 << 10) != 0 {
+            // remap: line length counts elements of (component size * dst components) bytes
+            let comp = ((r[0x1C2] >> 16) & 3) as u64 + 1;
+            let ncomp = ((r[0x1C2] >> 24) & 3) as u64 + 1;
+            len *= comp * ncomp;
+        }
+        // block-linear surface parameters: (block size reg, width, height, origin reg)
+        let bl = |blk: u32, width: u32, origin: u32| move |x: u64, y: u64| -> u64 {
+            let bh = 1u64 << ((blk >> 4) & 0xF);
+            let gobs_x = (width as u64).div_ceil(64);
+            let (x, y) = (x + (origin & 0xFFFF) as u64, y + (origin >> 16) as u64);
+            (y / (8 * bh)) * gobs_x * bh * 512 + (x / 64) * bh * 512 + ((y % (8 * bh)) / 8) * 512
+                + ((x % 64) / 32) * 256 + ((y % 8) / 2) * 64 + ((x % 32) / 16) * 32 + (y % 2) * 16 + (x % 16)
+        };
+        let src_pitch = ctl & (1 << 7) != 0;
+        let dst_pitch = ctl & (1 << 8) != 0;
+        let src_bl = bl(r[0x1CA], r[0x1CB], r[0x1CF]);
+        let dst_bl = bl(r[0x1C3], r[0x1C4], r[0x1C8]);
+        let mut line = vec![0u8; len as usize];
+        for y in 0..lines {
+            for x in (0..len).step_by(16) {
+                let n = (len - x).min(16) as usize;
+                let sa = if src_pitch || !multi { src + y * pitch_in + x } else { src + src_bl(x, y) };
+                let Some(c) = self.translate(sa) else { return };
+                let _ = mem.read(c, &mut line[x as usize..x as usize + n]);
+            }
+            for x in (0..len).step_by(16) {
+                let n = (len - x).min(16) as usize;
+                let da = if dst_pitch || !multi { dst + y * pitch_out + x } else { dst + dst_bl(x, y) };
+                let Some(c) = self.translate(da) else { return };
+                let _ = mem.write(c, &line[x as usize..x as usize + n]);
+            }
+        }
+        self.copies += 1;
     }
 
     fn semaphore(&mut self, mem: &mut Memory, ctl: u32) {
@@ -568,6 +622,80 @@ struct CbufReader<'a> {
 }
 
 impl crate::shader::Cbuf for CbufReader<'_> {
+    fn tex_handle(&mut self, off: u32) -> u32 {
+        let idx = self.gpu.regs3d[0x982] & 0x1F;
+        self.read(idx, off)
+    }
+
+    fn sample(&mut self, handle: u32, u: f32, v: f32) -> [f32; 4] {
+        let r = &self.gpu.regs3d;
+        let tic_pool = ((r[0x55D] as u64 & 0xFF) << 32) | r[0x55E] as u64;
+        let tsc_pool = ((r[0x557] as u64 & 0xFF) << 32) | r[0x558] as u64;
+        let (tic, tsc) = (handle & 0xFFFFF, handle >> 20);
+        let rd = |gpu: &Gpu, mem: &mut Memory, va: u64| -> [u32; 8] {
+            let mut w = [0u32; 8];
+            if let Some(c) = gpu.translate(va) {
+                for k in 0..8 { w[k] = mem.read_n(c + 4 * k as u64, 4).unwrap_or(0) as u32; }
+            }
+            w
+        };
+        let th = rd(self.gpu, self.mem, tic_pool + tic as u64 * 32);
+        let sh = rd(self.gpu, self.mem, tsc_pool + tsc as u64 * 32);
+        let addr = th[1] as u64 | ((th[2] as u64 & 0xFFFF) << 32);
+        let version = (th[2] >> 21) & 7;
+        let (w, h) = ((th[4] & 0xFFFF) as i64 + 1, (th[5] & 0xFFFF) as i64 + 1);
+        let fmt = th[0] & 0x7F;
+        let bpp: u64 = match fmt { 0x08 | 0x09 | 0x0D | 0x0F | 0x0C => 4, 0x1D => 1, 0x15 | 0x18 | 0x1E => 2, 0x01 => 16, 0x02 | 0x05 => 8, _ => 4 };
+        let bh = 1u64 << ((th[3] >> 3) & 7);
+        let pitch = ((th[3] & 0xFFFF) as u64) << 5;
+        let gobs_x = (w as u64 * bpp).div_ceil(64);
+        let wrap = |c: i64, n: i64, mode: u32| -> i64 {
+            match mode { 0 => c.rem_euclid(n), 1 => { let m = c.rem_euclid(2 * n); if m < n { m } else { 2 * n - 1 - m } }, _ => c.clamp(0, n - 1) }
+        };
+        let (wu, wv) = (sh[0] & 7, (sh[0] >> 3) & 7);
+        let texel = |gpu: &Gpu, mem: &mut Memory, x: i64, y: i64| -> [f32; 4] {
+            let (x, y) = (wrap(x, w, wu) as u64, wrap(y, h, wv) as u64);
+            let off = if version == 3 || version == 4 {
+                let xb = x * bpp;
+                (y / (8 * bh)) * gobs_x * bh * 512 + (xb / 64) * bh * 512 + ((y % (8 * bh)) / 8) * 512
+                    + ((xb % 64) / 32) * 256 + ((y % 8) / 2) * 64 + ((xb % 32) / 16) * 32 + (y % 2) * 16 + (xb % 16)
+            } else {
+                y * pitch + x * bpp
+            };
+            let Some(c) = gpu.translate(addr + off) else { return [0.0; 4] };
+            let raw = mem.read_n(c, bpp.min(8) as usize).unwrap_or(0);
+            match fmt {
+                0x08 | 0x09 => [0, 8, 16, 24].map(|s| ((raw >> s) & 0xFF) as f32 / 255.0),
+                0x0C => { // B8G8R8A8 -> rgba
+                    let c = [0, 8, 16, 24].map(|s| ((raw >> s) & 0xFF) as f32 / 255.0);
+                    [c[2], c[1], c[0], c[3]]
+                }
+                0x1D => [(raw & 0xFF) as f32 / 255.0, 0.0, 0.0, 1.0],
+                0x15 => { // B5G6R5
+                    [((raw >> 11) & 31) as f32 / 31.0, ((raw >> 5) & 63) as f32 / 63.0, (raw & 31) as f32 / 31.0, 1.0]
+                }
+                _ => [0, 8, 16, 24].map(|s| ((raw >> s) & 0xFF) as f32 / 255.0),
+            }
+        };
+        let linear = (sh[1] & 3) == 2;
+        let mut c = if linear {
+            let (fx, fy) = (u * w as f32 - 0.5, v * h as f32 - 0.5);
+            let (x0, y0) = (fx.floor() as i64, fy.floor() as i64);
+            let (ax, ay) = (fx - fx.floor(), fy - fy.floor());
+            let (a, b, c2, d) = (texel(self.gpu, self.mem, x0, y0), texel(self.gpu, self.mem, x0 + 1, y0),
+                texel(self.gpu, self.mem, x0, y0 + 1), texel(self.gpu, self.mem, x0 + 1, y0 + 1));
+            [0, 1, 2, 3].map(|k| (a[k] * (1.0 - ax) + b[k] * ax) * (1.0 - ay) + (c2[k] * (1.0 - ax) + d[k] * ax) * ay)
+        } else {
+            texel(self.gpu, self.mem, (u * w as f32).floor() as i64, (v * h as f32).floor() as i64)
+        };
+        // component swizzle (x/y/z/w sources)
+        let src = c;
+        for k in 0..4 {
+            c[k] = match (th[0] >> (19 + 3 * k)) & 7 { 0 => 0.0, 2 => src[0], 3 => src[1], 4 => src[2], 5 => src[3], 7 => 1.0, _ => src[k] };
+        }
+        c
+    }
+
     fn read(&mut self, idx: u32, off: u32) -> u32 {
         let (va, size) = self.gpu.cbufs[self.stage][idx as usize % 18];
         if va == 0 || off >= size { return 0; }

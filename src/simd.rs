@@ -282,6 +282,38 @@ impl Cpu {
         if i & 0x7F20_0000 == 0x1E20_0000 {
             return self.fp_scalar(i, pc);
         }
+        if i & 0x7F20_0000 == 0x1E00_0000 && field(i, 22, 2) < 2 {
+            // Conversions between FP and fixed-point: SCVTF/UCVTF (rmode 00, opc 010/011), FCVTZS/FCVTZU (rmode 11, opc 000/001)
+            let es = if field(i, 22, 2) == 0 { 32 } else { 64 };
+            let sf = bit(i, 31) == 1;
+            let fbits = 64 - field(i, 10, 6) as i32;
+            let (rd, rn) = (field(i, 0, 5), field(i, 5, 5));
+            let scale = 2f64.powi(fbits);
+            match (field(i, 19, 2), field(i, 16, 3)) {
+                (3, opc @ (0 | 1)) => {
+                    let f = (self.fget(rn, es) * scale).trunc();
+                    let v = match (opc == 0, sf) {
+                        (true, true) => f as i64 as u64,
+                        (true, false) => f as i32 as u32 as u64,
+                        (false, true) => f as u64,
+                        (false, false) => f as u32 as u64,
+                    };
+                    self.w(rd, v);
+                }
+                (0, opc @ (2 | 3)) => {
+                    let x = self.r(rn);
+                    let v = match (opc == 2, sf) {
+                        (true, true) => x as i64 as f64,
+                        (true, false) => x as u32 as i32 as f64,
+                        (false, true) => x as f64,
+                        (false, false) => x as u32 as f64,
+                    };
+                    self.fset(rd, es, v / scale);
+                }
+                _ => return unimpl(),
+            }
+            return Ok(Step::Ok);
+        }
         if i & 0x9FF8_0C00 == 0x0F00_0400 {
             return self.simd_modimm(i);
         }

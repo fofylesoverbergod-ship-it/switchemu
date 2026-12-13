@@ -25,6 +25,9 @@ pub struct Program {
 /// Constant buffer reader: (index, byte offset) -> word.
 pub trait Cbuf {
     fn read(&mut self, idx: u32, off: u32) -> u32;
+    /// Texture handle stored in the bound texture constant buffer at byte offset `off`.
+    fn tex_handle(&mut self, off: u32) -> u32;
+    fn sample(&mut self, handle: u32, u: f32, v: f32) -> [f32; 4];
 }
 
 fn f(v: u32) -> f32 { f32::from_bits(v) }
@@ -172,6 +175,25 @@ pub fn run(p: &Program, t: &mut Thread, ip: Option<&Interp>, cb: &mut dyn Cbuf) 
                 let off = t.get(a).wrapping_add(((bits(i, 20, 16) as i16) as i32) as u32);
                 let v = cb.read(bits(i, 36, 5), off);
                 t.set(d, v);
+            }
+            // TEXS: 2D sample, coords gpr8 (+ gpr20), results to gpr0.. and gpr28..
+            _ if op16 & 0xF600 == 0xD000 => {
+                let dst1 = bits(i, 28, 8);
+                let handle = cb.tex_handle(bits(i, 36, 13) * 4);
+                let (u0, v0) = (f(t.get(a)), f(t.get(bits(i, 20, 8))));
+                let texel = cb.sample(handle, u0, v0);
+                let sel = bits(i, 50, 3) as usize;
+                let lut: [u32; 8] = match (d != 255, dst1 != 255) {
+                    (true, true) => [0x7, 0xb, 0xd, 0xe, 0xf, 0, 0, 0],
+                    _ => [0x1, 0x2, 0x4, 0x8, 0x3, 0x9, 0xa, 0xc],
+                };
+                let mask = lut[sel];
+                let vals: Vec<u32> = (0..4).filter(|c| mask >> c & 1 == 1).map(|c| u(texel[c])).collect();
+                for (k, v) in vals.iter().enumerate() {
+                    if k < 2 { if d != 255 { t.set(d + k as u32, *v); } }
+                    else if dst1 != 255 { t.set(dst1 + (k - 2) as u32, *v); }
+                    else if d != 255 { t.set(d + k as u32, *v); }
+                }
             }
             _ => return Err(format!("unknown shader instruction {i:016x} at {}", pc - 1)),
         }
