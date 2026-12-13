@@ -4,6 +4,7 @@ pub mod gfx;
 pub mod gpu;
 pub mod shader;
 pub mod spirv;
+pub mod vk;
 pub mod hid;
 pub mod ipc;
 pub mod kernel;

@@ -57,6 +57,23 @@ jobs:
           done
           ls spv
           for f in spv/*.spv; do echo "== $f"; spirv-val --target-env vulkan1.1 $f; done
+      - name: GPU tests on Vulkan (lavapipe)
+        run: |
+          set -e
+          sudo apt-get install -y -qq mesa-vulkan-drivers > /dev/null
+          E="bin/switchemu"; V="--vulkan"
+          px() { python3 -c "import sys;d=open(sys.argv[1],'rb').read();i=d.index(b'255\\n')+4;print(*[list(d[i+3*(int(y)*1280+int(x)):][:3]) for x,y in (p.split(',') for p in sys.argv[2:])])" "$@"; }
+          $E homebrew/triangle/triangle.nro --headless --frames 10 --dump tri.ppm $V 2>&1 | grep -E "vk|vulkan|gpu:" | tee o.txt
+          grep -qE "vulkan draws: [1-9]" o.txt
+          echo "triangle: $(px tri.ppm 640,100 200,640 1100,640 100,100)"
+          $E homebrew/depth/depth.nro --headless --frames 5 --dump d.ppm $V 2>&1 | grep -E "vk|vulkan" || true
+          echo "depth: $(px d.ppm 640,250 560,500 640,650)"
+          $E homebrew/texture/texture.nro --headless --frames 4 --dump t.ppm $V 2>&1 | grep -E "vk|vulkan" || true
+          echo "texture: $(px t.ppm 450,250 800,250 450,450 800,450)"
+          $E homebrew/cube/cube.nro --headless --frames 4 --dump c.ppm $V 2>&1 | grep -E "vk|vulkan" || true
+          echo "cube: $(px c.ppm 100,100 640,360)"
+          $E homebrew/shaderops/shaderops.nro --headless --frames 2 --dump s.ppm $V 2>&1 | grep -E "vk|vulkan" || true
+          python3 homebrew/shaderops/check.py s.ppm || true
       - name: run homebrew in the emulator
         run: |
           set -e

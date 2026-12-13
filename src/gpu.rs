@@ -28,6 +28,9 @@ pub struct Gpu {
     pub macros: u64,
     pub draws: u64,
     pub copies: u64,
+    pub vk: Option<crate::vk::Vk>,
+    rt_bh: usize,
+    spv_cache: std::collections::HashMap<u64, Result<(Vec<u32>, crate::spirv::Iface), String>>,
     indexed: bool,
     /// Depth buffers kept host-side, keyed by zeta GPU address (one f32 per pixel).
     depth: std::collections::HashMap<u64, (usize, Vec<f32>)>,
@@ -46,7 +49,7 @@ pub struct Gpu {
 impl Gpu {
     pub fn new() -> Self {
         Gpu { maps: Vec::new(), next_va: 0x4_0000_0000, subch: [0; 8], regs3d: vec![0; 0x1000], regs_dma: vec![0; 0x800], syncpts: vec![0; 192],
-            clears: 0, methods: 0, macros: 0, draws: 0, copies: 0, indexed: false, depth: Default::default(), shader_errors: Vec::new(), cbufs: [[(0, 0); 18]; 5], log: false,
+            clears: 0, methods: 0, macros: 0, draws: 0, copies: 0, vk: None, rt_bh: 1, spv_cache: Default::default(), indexed: false, depth: Default::default(), shader_errors: Vec::new(), cbufs: [[(0, 0); 18]; 5], log: false,
             mme_code: vec![0; 0x2000], mme_code_ptr: 0, mme_start: vec![0; 0x80], mme_start_ptr: 0, pending_macro: None }
     }
 
@@ -86,6 +89,7 @@ impl Gpu {
             let w: Vec<u32> = words.chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
             self.run_pushbuffer(mem, &w);
         }
+        self.flush(mem);
     }
 
     fn run_pushbuffer(&mut self, mem: &mut Memory, w: &[u32]) {
@@ -254,6 +258,21 @@ impl Gpu {
         } else {
             (r[0x35D]..r[0x35D] + r[0x35E]).collect()
         };
+        // --- Vulkan path: translate both shaders (cached); fall back to software on any failure
+        let hash = |p: &Program| p.code.iter().fold(0xcbf29ce484222325u64, |h, &w| (h ^ w).wrapping_mul(0x100000001b3));
+        let (vs_key, fs_key) = (hash(&vs), hash(&fs) ^ 1);
+        let mut use_vk = self.vk.is_some() && r[0x204] == 0xD5 && matches!(topo, 0 | 1 | 3 | 4 | 5 | 6);
+        if use_vk {
+            for (key, prog, st) in [(vs_key, &vs, crate::spirv::Stage::Vertex), (fs_key, &fs, crate::spirv::Stage::Fragment)] {
+                let e = self.spv_cache.entry(key).or_insert_with(|| crate::spirv::translate(&prog.code, st));
+                if let Err(err) = e {
+                    let msg = format!("{err}");
+                    if self_report(&mut self.shader_errors, &msg) { eprintln!("[vk] shader not translatable, using software: {msg}"); }
+                    use_vk = false;
+                }
+            }
+        }
+        if !use_vk { self.flush(mem); }
         // --- vertex stage
         let mut cb = CbufReader { gpu: self, mem: &mut *mem, stage: 0 };
         let mut verts: Vec<Thread> = Vec::new();
@@ -289,6 +308,7 @@ impl Gpu {
                 }
                 if n < 4 { t.attr_in[0x20 + a * 4 + 3] = 1.0; }
             }
+            if use_vk { verts.push(t); continue; }
             match shader::run(&vs, &mut t, None, &mut cb) {
                 Ok(_) => {}
                 Err(e) => { if self_report(&mut cb.gpu.shader_errors, &e) { eprintln!("[gpu] vertex shader: {e}"); } return; }
@@ -296,6 +316,13 @@ impl Gpu {
             if std::env::var("GPU_VTX").is_ok() { eprintln!("[vtx] id {v} pos {:?}", &t.attr_out[0x1C..0x20]); }
             verts.push(t);
         }
+        if use_vk {
+            if let Err(e) = self.draw_vk(mem, &r, &verts, &order, topo, vs_key, fs_key) {
+                if self_report(&mut self.shader_errors, &e) { eprintln!("[vk] draw failed: {e}"); }
+            }
+            return;
+        }
+        let mut cb = CbufReader { gpu: self, mem: &mut *mem, stage: 0 };
         // --- primitive assembly (triangles, strips, fans)
         let n = order.len();
         let tris_idx: Vec<[usize; 3]> = match topo {
@@ -449,7 +476,138 @@ impl Gpu {
         if let Some(z) = zbuf { if let Some(d) = cb.gpu.zeta() { *d = z; } }
     }
 
+    pub fn enable_vulkan(&mut self) -> Result<String, String> {
+        let vk = crate::vk::Vk::new()?;
+        let name = vk.name.clone();
+        self.vk = Some(vk);
+        Ok(name)
+    }
+
+    /// Byte offset of pixel (x, y) in a block-linear RGBA8 surface.
+    fn bl_offset(x: usize, y: usize, w: usize, bh: usize) -> usize {
+        let xb = x * 4;
+        let gobs_x = (w * 4).div_ceil(64);
+        (y / (8 * bh)) * gobs_x * bh * 512 + (xb / 64) * bh * 512 + ((y % (8 * bh)) / 8) * 512
+            + ((xb % 64) / 32) * 256 + ((y % 8) / 2) * 64 + ((xb % 32) / 16) * 32 + (y % 2) * 16 + (xb % 16)
+    }
+
+    fn rt_info(&self) -> (u64, usize, usize, usize) {
+        let r = &self.regs3d;
+        (((r[0x200] as u64 & 0xFF) << 32) | r[0x201] as u64, r[0x202] as usize, r[0x203] as usize, 1usize << ((r[0x205] >> 4) & 0xF))
+    }
+
+    /// Ends the open Vulkan session and writes its results back to guest memory.
+    pub fn flush(&mut self, mem: &mut Memory) {
+        let Some(vk) = self.vk.as_mut() else { return };
+        match vk.end() {
+            Ok(Some(((rt_va, z_va, w, h), color, depth))) => {
+                let (w, h) = (w as usize, h as usize);
+                let bh = self.rt_bh;
+                if let Some(base) = self.translate(rt_va) {
+                    let size = Self::bl_offset(w - 1, h - 1, w, bh) + 4;
+                    let mut raw = vec![0u8; size];
+                    let _ = mem.read(base, &mut raw);
+                    for y in 0..h {
+                        for x in 0..w {
+                            let o = Self::bl_offset(x, y, w, bh);
+                            raw[o..o + 4].copy_from_slice(&color[(y * w + x) * 4..(y * w + x) * 4 + 4]);
+                        }
+                    }
+                    let _ = mem.write(base, &raw);
+                }
+                if let (Some(d), true) = (depth, z_va != 0) {
+                    if let Some(e) = self.depth.get_mut(&z_va) { if e.1.len() == d.len() { e.1 = d; } }
+                }
+            }
+            Ok(None) => {}
+            Err(e) => eprintln!("[vk] {e}"),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_vk(&mut self, mem: &mut Memory, r: &[u32], verts: &[crate::shader::Thread], order: &[usize], topo: u32, vs_key: u64, fs_key: u64) -> Result<(), String> {
+        use crate::spirv::{cbuf_binding, tex_binding, Stage, VERTEX_ID_LOCATION};
+        let (vs_code, vs_if) = self.spv_cache[&vs_key].clone().map_err(|e| e.to_string())?;
+        let (fs_code, fs_if) = self.spv_cache[&fs_key].clone().map_err(|e| e.to_string())?;
+        // session for this render target / depth buffer
+        let (rt_va, w, h, bh) = self.rt_info();
+        let ztest = r[0x4B3] & 1 != 0;
+        let zwrite = r[0x4BA] & 1 != 0;
+        let z_va = if (ztest || zwrite) && r[0x54E] & 1 != 0 { ((r[0x3F8] as u64 & 0xFF) << 32) | r[0x3F9] as u64 } else { 0 };
+        let key = (rt_va, z_va, w as u32, h as u32);
+        if !self.vk.as_ref().unwrap().has_session(key) {
+            self.flush(mem);
+            let base = self.translate(rt_va).ok_or("render target not mapped")?;
+            let size = Self::bl_offset(w - 1, h - 1, w, bh) + 4;
+            let mut raw = vec![0u8; size];
+            mem.read(base, &mut raw).map_err(|_| "render target read fault")?;
+            let mut color = vec![0u8; w * h * 4];
+            for y in 0..h { for x in 0..w { let o = Self::bl_offset(x, y, w, bh); color[(y * w + x) * 4..(y * w + x) * 4 + 4].copy_from_slice(&raw[o..o + 4]); } }
+            let depth = if z_va != 0 { self.zeta().map(|d| d.1.clone()) } else { None };
+            if depth.as_ref().is_some_and(|d| d.len() != w * h) { return Err("depth buffer size differs from render target".into()); }
+            self.rt_bh = bh;
+            self.vk.as_mut().unwrap().begin(key, &color, depth.as_deref())?;
+        }
+        // vertex stream: 32 vec4 per vertex
+        let mut vertices = Vec::with_capacity(order.len() * 128);
+        for &k in order {
+            let t = &verts[k];
+            let mut rec = [0f32; 128];
+            rec.copy_from_slice(&t.attr_in[0x20..0xA0]);
+            if vs_if.inputs.contains(&VERTEX_ID_LOCATION) { rec[VERTEX_ID_LOCATION as usize * 4] = f32::from_bits(t.vertex_id); }
+            vertices.extend_from_slice(&rec);
+        }
+        // constant buffers and textures
+        let mut buffers = Vec::new();
+        let mut textures = Vec::new();
+        for (st, iface, sidx) in [(Stage::Vertex, &vs_if, 0usize), (Stage::Fragment, &fs_if, 4usize)] {
+            for &c in &iface.cbufs {
+                let (va, size) = self.cbufs[sidx][c as usize];
+                let mut data = vec![0u8; (size as usize).clamp(16, 0x10000)];
+                if va != 0 { if let Some(cpu) = self.translate(va) { let _ = mem.read(cpu, &mut data); } }
+                buffers.push((cbuf_binding(st, c), data));
+            }
+            for (k, &off) in iface.textures.iter().enumerate() {
+                let mut cb = CbufReader { gpu: self, mem: &mut *mem, stage: sidx };
+                use crate::shader::Cbuf;
+                let handle = cb.tex_handle(off);
+                let tex = cb.decode_texture(handle).ok_or("texture not decodable")?;
+                textures.push((tex_binding(st, k), tex));
+            }
+        }
+        let vf = |k: usize| f32::from_bits(r[0x280 + k]);
+        let (sx, sy, sz, tx, ty, tz) = (vf(0), vf(1), vf(2), vf(3), vf(4), vf(5));
+        let map_cmp = |v: u32| if v >= 0x200 { (v - 0x200).min(7) } else { v.saturating_sub(1).min(7) };
+        let map_factor = |v: u32| match v {
+            1 | 0x4000 => 0, 2 | 0x4001 => 1, 3 | 0x4300 => 2, 4 | 0x4301 => 3, 5 | 0x4302 => 6, 6 | 0x4303 => 7,
+            7 | 0x4304 => 8, 8 | 0x4305 => 9, 9 | 0x4306 => 4, 10 | 0x4307 => 5, _ => 1,
+        };
+        let map_op = |v: u32| match v { 2 | 0x800A => 1, 3 | 0x800B => 2, 4 | 0x8007 => 3, 5 | 0x8008 => 4, _ => 0 };
+        let cull = if r[0x646] & 1 != 0 { match r[0x648] { 0x404 => 1, 0x405 => 2, 0x408 => 3, _ => 0 } } else { 0 };
+        let front_ccw = r[0x647] != 0x900;
+        let bf = |k: usize| r[0x780 + k];
+        let state = crate::vk::State {
+            topology: match topo { 0 => 0, 1 => 1, 3 => 2, 4 => 3, 5 => 4, _ => 5 },
+            cull,
+            front_ccw: front_ccw != (sy < 0.0),
+            depth_test: ztest,
+            depth_write: zwrite,
+            depth_op: map_cmp(r[0x4C3]),
+            blend: r[0x4D8] & 1 != 0,
+            blend_f: [map_op(bf(1)), map_factor(bf(2)), map_factor(bf(3)), map_op(bf(4)), map_factor(bf(5)), map_factor(bf(6))],
+            has_depth: false,
+        };
+        let dc = crate::vk::DrawCall {
+            vs: &vs_code, vs_key, fs: &fs_code, fs_key, vs_iface: &vs_if, fs_iface: &fs_if, state,
+            vertices: &vertices, vertex_count: order.len() as u32, buffers, textures,
+            viewport: crate::vk::Viewport { x: tx - sx, y: ty - sy, width: 2.0 * sx, height: 2.0 * sy, minDepth: tz.clamp(0.0, 1.0), maxDepth: (tz + sz).clamp(0.0, 1.0) },
+            scissor: crate::vk::Rect2D { x: 0, y: 0, width: w as u32, height: h as u32 },
+        };
+        self.vk.as_mut().unwrap().draw(dc)
+    }
+
     fn dma_launch(&mut self, mem: &mut Memory, ctl: u32) {
+        self.flush(mem);
         let r = &self.regs_dma;
         let src = ((r[0x100] as u64 & 0xFF) << 32) | r[0x101] as u64;
         let dst = ((r[0x102] as u64 & 0xFF) << 32) | r[0x103] as u64;
@@ -494,6 +652,7 @@ impl Gpu {
     }
 
     fn semaphore(&mut self, mem: &mut Memory, ctl: u32) {
+        self.flush(mem);
         let r = &self.regs3d;
         let va = ((r[SEMAPHORE_ADDRESS_HIGH] as u64 & 0xFF) << 32) | r[SEMAPHORE_ADDRESS_HIGH + 1] as u64;
         let payload = r[SEMAPHORE_ADDRESS_HIGH + 2];
@@ -518,6 +677,7 @@ impl Gpu {
     }
 
     fn clear(&mut self, mem: &mut Memory, ctl: u32) {
+        self.flush(mem);
         if ctl & 1 != 0 {
             let z = f32::from_bits(self.regs3d[0x364]);
             if let Some(d) = self.zeta() { d.1.fill(z); }
@@ -716,6 +876,36 @@ struct CbufReader<'a> {
     gpu: &'a mut Gpu,
     mem: &'a mut Memory,
     stage: usize,
+}
+
+impl CbufReader<'_> {
+    fn desc(&mut self, pool_reg: usize, idx: u32) -> [u32; 8] {
+        let r = &self.gpu.regs3d;
+        let pool = ((r[pool_reg] as u64 & 0xFF) << 32) | r[pool_reg + 1] as u64;
+        let mut w = [0u32; 8];
+        if let Some(c) = self.gpu.translate(pool + idx as u64 * 32) {
+            for k in 0..8 { w[k] = self.mem.read_n(c + 4 * k as u64, 4).unwrap_or(0) as u32; }
+        }
+        w
+    }
+
+    /// Decodes a whole texture to RGBA8 (texel centers, so bilinear sampling returns exact texels).
+    fn decode_texture(&mut self, handle: u32) -> Option<crate::vk::Texture> {
+        use crate::shader::Cbuf;
+        let th = self.desc(0x55D, handle & 0xFFFFF);
+        let sh = self.desc(0x557, handle >> 20);
+        let (w, h) = ((th[4] & 0xFFFF) + 1, (th[5] & 0xFFFF) + 1);
+        if w * h > 4096 * 4096 { return None; }
+        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let c = self.sample(handle, (x as f32 + 0.5) / w as f32, (y as f32 + 0.5) / h as f32);
+                rgba.extend(c.map(|v| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8));
+            }
+        }
+        let wrap = |m: u32| match m { 0 => 0, 1 => 1, _ => 2 };
+        Some(crate::vk::Texture { width: w, height: h, rgba, linear: (sh[1] & 3) == 2, wrap: [wrap(sh[0] & 7), wrap((sh[0] >> 3) & 7)] })
+    }
 }
 
 impl crate::shader::Cbuf for CbufReader<'_> {

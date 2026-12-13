@@ -22,6 +22,12 @@ fn main() {
     });
     k.ipc_log = args.iter().any(|a| a == "--ipc");
     k.gfx.gpu.log = args.iter().any(|a| a == "--gpu");
+    if args.iter().any(|a| a == "--vulkan") {
+        match k.gfx.gpu.enable_vulkan() {
+            Ok(name) => eprintln!("[vk] using Vulkan device: {name}"),
+            Err(e) => eprintln!("[vk] Vulkan unavailable ({e}), using the software renderer"),
+        }
+    }
 
     let opt = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
     if let Some(d) = opt("--sdmc") {
@@ -110,6 +116,7 @@ fn main() {
     eprintln!("[emu] frames presented by guest: {}", k.gfx.frames);
     if k.gfx.gpu.methods > 0 {
         eprintln!("[emu] gpu: {} methods, {} clears, {} draws", k.gfx.gpu.methods, k.gfx.gpu.clears, k.gfx.gpu.draws);
+        if let Some(vk) = &k.gfx.gpu.vk { eprintln!("[emu] vulkan draws: {}", vk.draws); }
     }
     if let Some(path) = dump {
         let mut ppm = format!("P6\n{} {}\n255\n", gfx::SCREEN_W, gfx::SCREEN_H).into_bytes();
