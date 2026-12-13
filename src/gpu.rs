@@ -194,6 +194,7 @@ impl Gpu {
             let p = self.i2m_pos + k;
             if p >= total || line_len == 0 { break; }
             let (y, x) = (p / line_len, p % line_len);
+            let (x, y) = if pitch_layout { (x, y) } else { (x + r[0xA] as u64, y + r[0xB] as u64) };
             let off = if pitch_layout {
                 y * r[4] as u64 + x
             } else {
@@ -670,17 +671,19 @@ impl Gpu {
         let multi = ctl & (1 << 9) != 0;
         let mut len = r[0x106] as u64;
         let lines = if multi { r[0x107] as u64 } else { 1 };
+        // with remap on, line length, surface widths and origin X count elements, not bytes
+        let mut bpe = 1u64;
         if ctl & (1 << 10) != 0 {
-            // remap: line length counts elements of (component size * dst components) bytes
             let comp = ((r[0x1C2] >> 16) & 3) as u64 + 1;
             let ncomp = ((r[0x1C2] >> 24) & 3) as u64 + 1;
-            len *= comp * ncomp;
+            bpe = comp * ncomp;
+            len *= bpe;
         }
         // block-linear surface parameters: (block size reg, width, height, origin reg)
         let bl = |blk: u32, width: u32, origin: u32| move |x: u64, y: u64| -> u64 {
             let bh = 1u64 << ((blk >> 4) & 0xF);
-            let gobs_x = (width as u64).div_ceil(64);
-            let (x, y) = (x + (origin & 0xFFFF) as u64, y + (origin >> 16) as u64);
+            let gobs_x = (width as u64 * bpe).div_ceil(64);
+            let (x, y) = (x + (origin & 0xFFFF) as u64 * bpe, y + (origin >> 16) as u64);
             (y / (8 * bh)) * gobs_x * bh * 512 + (x / 64) * bh * 512 + ((y % (8 * bh)) / 8) * 512
                 + ((x % 64) / 32) * 256 + ((y % 8) / 2) * 64 + ((x % 32) / 16) * 32 + (y % 2) * 16 + (x % 16)
         };
@@ -995,6 +998,12 @@ impl crate::shader::Cbuf for CbufReader<'_> {
         let pitch = ((th[3] & 0xFFFF) as u64) << 5;
         let bc = crate::bcn::block_bytes(fmt);
         let bpp = bc.unwrap_or(bpp);
+        if std::env::var_os("GPU_SUMMARY").is_some() {
+            thread_local!(static SEEN: std::cell::RefCell<std::collections::HashSet<[u32; 8]>> = Default::default());
+            if SEEN.with(|s| s.borrow_mut().insert(th)) {
+                eprintln!("[tic] {tic} va {addr:#x} {w}x{h} fmt {fmt:#x} ver {version} bh {bh} pitch {pitch} raw {th:08x?} tsc {sh:08x?}");
+            }
+        }
         let gobs_x = (if bc.is_some() { (w as u64).div_ceil(4) } else { w as u64 } * bpp).div_ceil(64);
         let wrap = |c: i64, n: i64, mode: u32| -> i64 {
             match mode { 0 => c.rem_euclid(n), 1 => { let m = c.rem_euclid(2 * n); if m < n { m } else { 2 * n - 1 - m } }, _ => c.clamp(0, n - 1) }
