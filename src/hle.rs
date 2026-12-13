@@ -352,6 +352,66 @@ pub fn dispatch(k: &mut Kernel, mem: &mut Memory, req: &Req) -> Result<Option<Re
         ("hid", 211) => Reply::ok().data(&[1u8, 0, 0, 0]),
         ("IActiveVibrationDeviceList", _) => Reply::ok(),
 
+        // ---------------- audout ----------------
+        ("audout:u", 0) | ("audout:u", 2) => {
+            let mut n = [0u8; 0x100];
+            n[..9].copy_from_slice(b"DeviceOut");
+            write_out(mem, req, &n)?;
+            Reply::ok().data(&1u32.to_le_bytes())
+        }
+        ("audout:u", 1) | ("audout:u", 3) => {
+            let ch = match req.u32_at(4) & 0xFFFF { 1 => 1, _ => 2 };
+            let ev = k.new_handle(Obj::Event(false));
+            let id = k.audio.open(ch, ev);
+            let mut n = [0u8; 0x100];
+            n[..9].copy_from_slice(b"DeviceOut");
+            write_out(mem, req, &n)?;
+            let d = [crate::audio::RATE, ch, 2 /* PCM16 */, 1 /* stopped */];
+            Reply::ok().data(&d.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>()).obj(&format!("IAudioOut:{id}"))
+        }
+        (o, c) if o.starts_with("IAudioOut:") => {
+            let id: usize = o[10..].parse().map_err(|_| "bad audio out id")?;
+            let out = &mut k.audio.outs[id];
+            match c {
+                0 => Reply::ok().data(&(if out.started { 0u32 } else { 1 }).to_le_bytes()),
+                1 => { out.started = true; Reply::ok() }
+                2 => { out.started = false; Reply::ok() }
+                3 | 7 => {
+                    let d = if c == 7 { crate::services::read_auto_in(mem, req, 0)? } else { read_in_buf(mem, req)? };
+                    if d.len() >= 0x28 {
+                        let q = |o: usize| u64::from_le_bytes(d[o..o + 8].try_into().unwrap());
+                        let (ptr, size, off) = (q(8), q(0x18), q(0x20));
+                        out.queue.push_back(crate::audio::OutBuf { tag: req.u64_at(0), ptr: ptr + off, size, pos: 0 });
+                    }
+                    Reply::ok()
+                }
+                4 => {
+                    let mut r = Reply::ok();
+                    r.copy.push(out.event);
+                    r
+                }
+                5 | 8 => {
+                    let cap = if c == 8 { req.bufs.c.iter().chain(req.bufs.b.iter()).map(|b| b.1).max().unwrap_or(0) } else { out_buf(req).map_or(0, |b| b.1) } / 8;
+                    let n = cap.min(out.released.len());
+                    let tags: Vec<u8> = out.released.drain(..n).flat_map(|t| t.to_le_bytes()).collect();
+                    if let Some((addr, _)) = req.bufs.c.iter().chain(req.bufs.b.iter()).find(|b| b.1 > 0).copied() {
+                        mem.write(addr, &tags).map_err(|f| format!("audout released fault {:#x}", f.0))?;
+                    }
+                    Reply::ok().data(&(n as u32).to_le_bytes())
+                }
+                6 => {
+                    let tag = req.u64_at(0);
+                    Reply::ok().data(&[out.queue.iter().any(|b| b.tag == tag) as u8, 0, 0, 0])
+                }
+                9 => Reply::ok().data(&(out.queue.len() as u32).to_le_bytes()),
+                10 => Reply::ok().data(&out.played.to_le_bytes()),
+                11 => Reply::ok().data(&[out.queue.is_empty() as u8, 0, 0, 0]),
+                12 => { out.volume = f32::from_bits(req.u32_at(0)); Reply::ok() }
+                13 => Reply::ok().data(&out.volume.to_le_bytes()),
+                _ => Reply::ok(),
+            }
+        }
+
         // ---------------- save data ----------------
         ("fsp-srv", 22) => Reply::ok(), // CreateSaveDataFileSystem
         ("fsp-srv", 51) | ("fsp-srv", 52) | ("fsp-srv", 53) => {

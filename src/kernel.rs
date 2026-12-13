@@ -79,6 +79,7 @@ pub struct Kernel {
     pub romfs: Option<Box<dyn crate::nca::Storage>>,
     /// applet storages (launch parameters, CreateStorage)
     pub am_storages: Vec<Vec<u8>>,
+    pub audio: crate::audio::Audio,
     pub dir_pos: HashMap<u32, usize>,
     pub vsync_event: u32,
     next_vsync: u64,
@@ -131,6 +132,7 @@ impl Kernel {
             sdmc_root: std::path::PathBuf::from("sdmc"),
             romfs: None,
             am_storages: Vec::new(),
+            audio: Default::default(),
             dir_pos: HashMap::new(),
             vsync_event: 0,
             next_vsync: 0,
@@ -262,6 +264,9 @@ impl Kernel {
                     self.sampling += 1;
                     crate::hid::write_npad(mem, shm, self.sampling, self.buttons);
                 }
+                for e in self.audio.tick(mem) {
+                    if let Some(Obj::Event(s)) = self.handles.get_mut(&e) { *s = true; }
+                }
                 if !hook(self, mem) {
                     return Ok(0);
                 }
@@ -334,6 +339,9 @@ impl Kernel {
                 if let Some(shm) = self.hid_shmem {
                     self.sampling += 1;
                     crate::hid::write_npad(mem, shm, self.sampling, self.buttons);
+                }
+                for e in self.audio.tick(mem) {
+                    if let Some(Obj::Event(s)) = self.handles.get_mut(&e) { *s = true; }
                 }
                 if !hook(self, mem) {
                     return Ok(0);

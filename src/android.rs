@@ -42,6 +42,12 @@ fn run(path: String, sdmc: String, nce: bool) {
         Ok(dev) => log(&format!("[emu] GPU: Vulkan on {dev}\n")),
         Err(e) => log(&format!("[emu] GPU: software renderer ({e})\n")),
     }
+    static AUDIO: std::sync::Once = std::sync::Once::new();
+    AUDIO.call_once(|| match crate::audio::start_android_output() {
+        Ok(()) => log("[emu] audio: AAudio 48 kHz stereo\n"),
+        Err(e) => log(&format!("[emu] audio off: {e}\n")),
+    });
+    crate::audio::SINK.lock().unwrap().clear();
     let mut last = Instant::now();
     let mut hook = |k: &mut crate::kernel::Kernel, _m: &mut crate::mem::Memory| -> bool {
         k.buttons = BUTTONS.load(Ordering::Relaxed);

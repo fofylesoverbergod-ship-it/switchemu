@@ -31,6 +31,8 @@ fn main() {
 
     let opt = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
     k.romfs = romfs;
+    let wav = opt("--wav");
+    if wav.is_some() { k.audio.capture = Some(Vec::new()); }
     if let Some(p) = opt("--romfs") {
         let f = std::fs::File::open(&p).unwrap_or_else(|e| { eprintln!("--romfs {p}: {e}"); std::process::exit(1) });
         let len = f.metadata().map(|m| m.len()).unwrap_or(0);
@@ -131,6 +133,10 @@ fn main() {
         }
         std::fs::write(&path, ppm).expect("write dump");
         eprintln!("[emu] last frame written to {path}");
+    }
+    if let (Some(path), Some(c)) = (&wav, &k.audio.capture) {
+        switchemu::audio::write_wav(path, c).expect("write wav");
+        eprintln!("[emu] audio: {} frames written to {path}", c.len() / 2);
     }
     match result {
         Ok(code) => {

@@ -342,6 +342,9 @@ impl Cpu {
         if i & 0x7F20_0000 == 0x1E20_0000 {
             return self.fp_scalar(i, pc);
         }
+        if i & 0xDF3E_0C00 == 0x5E20_0800 {
+            return self.scalar_misc(i, pc);
+        }
         if i & 0x7F20_0000 == 0x1E00_0000 && field(i, 22, 2) < 2 {
             // Conversions between FP and fixed-point: SCVTF/UCVTF (rmode 00, opc 010/011), FCVTZS/FCVTZU (rmode 11, opc 000/001)
             let es = if field(i, 22, 2) == 0 { 32 } else { 64 };
@@ -945,6 +948,64 @@ impl Cpu {
             _ => return Err(format!("unimplemented SIMD misc {:#010x} at {:#x}", i, pc)),
         }
         self.vr[rd] = out;
+        Ok(Step::Ok)
+    }
+
+    /// AdvSIMD scalar two-register misc: FP<->int conversions in SIMD registers, integer compares
+    /// against zero, ABS/NEG.
+    fn scalar_misc(&mut self, i: u32, pc: u64) -> R {
+        let u = bit(i, 29) == 1;
+        let size = field(i, 22, 2);
+        let opcode = field(i, 12, 5);
+        let (rd, rn) = (field(i, 0, 5) as usize, field(i, 5, 5) as usize);
+        let a = self.vr[rn];
+        let fp = matches!(opcode, 0b11011 | 0b11101 | 0b11010 | 0b11100 | 0b11000 | 0b11001 | 0b01100 | 0b01101 | 0b01110 | 0b11111);
+        let (es, r) = if fp {
+            let es = if size & 1 == 1 { 64 } else { 32 };
+            let xb = lane(a, 0, es);
+            let x = to_f(xb, es);
+            let sat_s = |v: f64| if es == 32 { (v as i32) as u32 as u64 } else { v as i64 as u64 };
+            let sat_u = |v: f64| if es == 32 { v as u32 as u64 } else { v as u64 };
+            let r = match (opcode, u, size >> 1) {
+                (0b11011, false, 1) => sat_s(x.trunc()),
+                (0b11011, true, 1) => sat_u(x.trunc()),
+                (0b11010, false, 0) => sat_s(x.round_ties_even()), // FCVTNS
+                (0b11010, true, 0) => sat_u(x.round_ties_even()),
+                (0b11011, false, 0) => sat_s(x.floor()), // FCVTMS
+                (0b11011, true, 0) => sat_u(x.floor()),
+                (0b11010, false, 1) => sat_s(x.ceil()), // FCVTPS
+                (0b11010, true, 1) => sat_u(x.ceil()),
+                (0b11100, false, 0) => sat_s(x.round()), // FCVTAS
+                (0b11100, true, 0) => sat_u(x.round()),
+                (0b11101, false, 0) => from_f(sext(xb, es) as f64, es), // SCVTF
+                (0b11101, true, 0) => from_f(xb as f64, es),            // UCVTF
+                (0b11101, false, 1) => from_f(1.0 / x, es),              // FRECPE (approx)
+                (0b11111, true, 1) => from_f(1.0 / x.sqrt(), es),        // FRSQRTE (approx)
+                (0b01100, u, 1) => { let c = if u { x >= 0.0 } else { x > 0.0 }; if c { all_ones(es) } else { 0 } }
+                (0b01101, u, 1) => { let c = if u { x <= 0.0 } else { x == 0.0 }; if c { all_ones(es) } else { 0 } }
+                (0b01110, false, 1) => if x < 0.0 { all_ones(es) } else { 0 },
+                _ => return Err(format!("unimplemented scalar SIMD misc {:#010x} at {:#x}", i, pc)),
+            };
+            (es, r)
+        } else {
+            let es = 8u32 << size;
+            let x = lane(a, 0, es);
+            let sx = sext(x, es);
+            let cmp = |c: bool| if c { all_ones(es) } else { 0 };
+            let r = match (opcode, u) {
+                (0b01001, false) => cmp(x == 0),
+                (0b01000, false) => cmp(sx > 0),
+                (0b01000, true) => cmp(sx >= 0),
+                (0b01001, true) => cmp(sx <= 0),
+                (0b01010, false) => cmp(sx < 0),
+                (0b01011, false) => sx.unsigned_abs(),
+                (0b01011, true) => (sx as u64).wrapping_neg(),
+                _ => return Err(format!("unimplemented scalar SIMD misc {:#010x} at {:#x}", i, pc)),
+            };
+            (es, r & all_ones(es))
+        };
+        let _ = es;
+        self.vr[rd] = r as u128;
         Ok(Step::Ok)
     }
 

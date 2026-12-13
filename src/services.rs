@@ -239,7 +239,7 @@ pub(crate) fn out_buf(req: &Req) -> Option<(u64, usize)> {
 }
 /// The k-th "auto select" input buffer: sent as both an X (pointer) and an A (map) descriptor,
 /// one of which is empty.
-fn read_auto_in(mem: &mut Memory, req: &Req, k: usize) -> Result<Vec<u8>, String> {
+pub(crate) fn read_auto_in(mem: &mut Memory, req: &Req, k: usize) -> Result<Vec<u8>, String> {
     let x = req.bufs.x.get(k).copied().filter(|b| b.1 > 0);
     let a = req.bufs.a.get(k).copied().filter(|b| b.1 > 0);
     let Some((addr, size)) = x.or(a) else { return Ok(Vec::new()) };

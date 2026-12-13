@@ -18,6 +18,7 @@ pub mod nca;
 pub mod xci;
 pub mod bcn;
 pub mod hle;
+pub mod audio;
 pub mod services;
 #[cfg(target_os = "android")]
 mod android;
