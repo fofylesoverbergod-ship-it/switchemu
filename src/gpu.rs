@@ -24,6 +24,8 @@ pub struct Gpu {
     pub methods: u64,
     pub macros: u64,
     pub draws: u64,
+    /// Depth buffers kept host-side, keyed by zeta GPU address (one f32 per pixel).
+    depth: std::collections::HashMap<u64, (usize, Vec<f32>)>,
     pub shader_errors: Vec<String>,
     /// Bound constant buffers per stage: (gpu va, size)
     pub cbufs: [[(u64, u32); 18]; 5],
@@ -39,7 +41,7 @@ pub struct Gpu {
 impl Gpu {
     pub fn new() -> Self {
         Gpu { maps: Vec::new(), next_va: 0x4_0000_0000, subch: [0; 8], regs3d: vec![0; 0x1000], syncpts: vec![0; 192],
-            clears: 0, methods: 0, macros: 0, draws: 0, shader_errors: Vec::new(), cbufs: [[(0, 0); 18]; 5], log: false,
+            clears: 0, methods: 0, macros: 0, draws: 0, depth: Default::default(), shader_errors: Vec::new(), cbufs: [[(0, 0); 18]; 5], log: false,
             mme_code: vec![0; 0x2000], mme_code_ptr: 0, mme_start: vec![0; 0x80], mme_start_ptr: 0, pending_macro: None }
     }
 
@@ -272,9 +274,21 @@ impl Gpu {
         // viewport 0
         let vf = |k: usize| f32::from_bits(r[0x280 + k]);
         let (sx, sy, tx, ty) = (vf(0), vf(1), vf(3), vf(4));
+        let (zs, zt) = (vf(2), vf(5));
+        let ztest = r[0x4B3] & 1 != 0;
+        let zwrite = r[0x4BA] & 1 != 0;
+        let zfunc = r[0x4C3];
+        let pass = move |z: f32, old: f32| -> bool {
+            match zfunc & 0xF { // GL (0x200+n) and D3D (1+n) encodings share the low bits pattern
+                _ if zfunc >= 0x200 => match zfunc - 0x200 { 0 => false, 1 => z < old, 2 => z == old, 3 => z <= old, 4 => z > old, 5 => z != old, 6 => z >= old, _ => true },
+                1 => false, 2 => z < old, 3 => z == old, 4 => z <= old, 5 => z > old, 6 => z != old, 7 => z >= old, _ => true,
+            }
+        };
+        let mut zbuf = if ztest || zwrite { cb.gpu.zeta().map(|d| std::mem::take(d)) } else { None };
         for tri in tris {
             // clip-space -> window, plus per-vertex varyings divided by w (0x1F <- 1/w)
             let mut sc = [(0f32, 0f32); 3];
+            let mut zw = [0f32; 3];
             let mut vary: Vec<[f32; 0x100]> = Vec::new();
             let mut behind = false;
             for (k, &vi) in tri.iter().enumerate() {
@@ -283,6 +297,7 @@ impl Gpu {
                 if cw <= 0.0 { behind = true; }
                 let iw = 1.0 / cw;
                 sc[k] = (o[0x1C] * iw * sx + tx, o[0x1D] * iw * sy + ty);
+                zw[k] = o[0x1E] * iw * zs + zt;
                 let mut va = [0f32; 0x100];
                 for j in 0x20..0x100 { va[j] = o[j] * iw; }
                 va[0x1F] = iw;
@@ -304,6 +319,14 @@ impl Gpu {
                     let b1 = edge(sc[2], sc[0], p) / area;
                     let b2 = 1.0 - b0 - b1;
                     if b0 < 0.0 || b1 < 0.0 || b2 < 0.0 { continue; }
+                    if let Some((zw_, zb)) = zbuf.as_mut() {
+                        let z = b0 * zw[0] + b1 * zw[1] + b2 * zw[2];
+                        let zi = y as usize * *zw_ + x as usize;
+                        if zi < zb.len() {
+                            if ztest && !pass(z, zb[zi]) { continue; }
+                            if zwrite { zb[zi] = z; }
+                        }
+                    }
                     let ip = Interp { bary: [b0, b1, b2], vary: [&vary[0], &vary[1], &vary[2]], frag_xy: p };
                     t.r = [0; 256];
                     cb.stage = 4;
@@ -316,6 +339,7 @@ impl Gpu {
                 }
             }
         }
+        if let Some(z) = zbuf { if let Some(d) = cb.gpu.zeta() { *d = z; } }
     }
 
     fn semaphore(&mut self, mem: &mut Memory, ctl: u32) {
@@ -331,7 +355,22 @@ impl Gpu {
         }
     }
 
+    fn zeta(&mut self) -> Option<&mut (usize, Vec<f32>)> {
+        let r = &self.regs3d;
+        if r[0x54E] & 1 == 0 { return None; }
+        let va = ((r[0x3F8] as u64 & 0xFF) << 32) | r[0x3F9] as u64;
+        let (w, h) = (r[0x48A] as usize, r[0x48B] as usize & 0xFFFF);
+        if w == 0 || h == 0 || w * h > 1 << 24 { return None; }
+        let e = self.depth.entry(va).or_insert_with(|| (w, vec![1.0; w * h]));
+        if e.1.len() != w * h { *e = (w, vec![1.0; w * h]); }
+        Some(e)
+    }
+
     fn clear(&mut self, mem: &mut Memory, ctl: u32) {
+        if ctl & 1 != 0 {
+            let z = f32::from_bits(self.regs3d[0x364]);
+            if let Some(d) = self.zeta() { d.1.fill(z); }
+        }
         let rt = ((ctl >> 6) & 0xF) as usize;
         if ctl & 0x3C == 0 {
             return; // depth/stencil only
