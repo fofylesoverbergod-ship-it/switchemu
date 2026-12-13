@@ -274,6 +274,66 @@ impl Cpu {
     }
 
     #[inline(never)]
+    /// Vector / scalar "by element" ops: FMLA/FMLS/FMUL/FMULX and integer MLA/MLS/MUL.
+    fn simd_by_elem(&mut self, i: u32, pc: u64) -> R {
+        let scalar = bit(i, 28) == 1;
+        let q = bit(i, 30) == 1;
+        let u = bit(i, 29) == 1;
+        let size = field(i, 22, 2);
+        let op = field(i, 12, 4);
+        let (h, l, m) = (bit(i, 11), bit(i, 21), bit(i, 20));
+        let (rd, rn) = (field(i, 0, 5) as usize, field(i, 5, 5) as usize);
+        let fp = matches!(op, 0x1 | 0x5 | 0x9);
+        let (es, idx, rm) = if fp {
+            match size {
+                2 => (32, h << 1 | l, field(i, 16, 5)),
+                3 => (64, h, field(i, 16, 5)),
+                _ => return Err(format!("unimplemented by-element {:#010x} at {:#x}", i, pc)),
+            }
+        } else {
+            match size {
+                1 => (16, h << 2 | l << 1 | m, field(i, 16, 4)),
+                2 => (32, h << 1 | l, field(i, 16, 5)),
+                _ => return Err(format!("unimplemented by-element {:#010x} at {:#x}", i, pc)),
+            }
+        };
+        let lanes = if scalar { 1 } else if q { 128 / es } else { 64 / es };
+        let (vn, vm, vd) = (self.vr[rn], self.vr[rm as usize], self.vr[rd]);
+        let e = lane(vm, idx, es);
+        let mut out = if scalar { 0 } else { 0u128 };
+        for k in 0..lanes {
+            let a = lane(vn, k, es);
+            let d = lane(vd, k, es);
+            let r = if fp {
+                let (x, y, z) = if es == 32 {
+                    (f32::from_bits(a as u32) as f64, f32::from_bits(e as u32) as f64, f32::from_bits(d as u32) as f64)
+                } else {
+                    (f64::from_bits(a), f64::from_bits(e), f64::from_bits(d))
+                };
+                let v = match (op, u) {
+                    (0x1, _) => x.mul_add(y, z),
+                    (0x5, _) => (-x).mul_add(y, z),
+                    _ => x * y,
+                };
+                let v = if es == 32 {
+                    // compute FMA in f32 for exact rounding
+                    let (x, y, z) = (f32::from_bits(a as u32), f32::from_bits(e as u32), f32::from_bits(d as u32));
+                    (match op { 0x1 => x.mul_add(y, z), 0x5 => (-x).mul_add(y, z), _ => x * y }).to_bits() as u64
+                } else {
+                    v.to_bits()
+                };
+                v
+            } else {
+                let mask = if es == 64 { u64::MAX } else { (1u64 << es) - 1 };
+                let p = a.wrapping_mul(e);
+                (match op { 0x0 => d.wrapping_add(p), 0x4 => d.wrapping_sub(p), 0x8 => p, _ => return Err(format!("unimplemented by-element {:#010x} at {:#x}", i, pc)) }) & mask
+            };
+            set_lane(&mut out, k, es, r);
+        }
+        self.vr[rd] = out;
+        Ok(Step::Ok)
+    }
+
     pub(super) fn simd_dp(&mut self, i: u32, pc: u64) -> R {
         let unimpl = || Err(format!("unimplemented SIMD/FP {:#010x} at {:#x}", i, pc));
         if i & 0x7F00_0000 == 0x1F00_0000 {
@@ -313,6 +373,9 @@ impl Cpu {
                 _ => return unimpl(),
             }
             return Ok(Step::Ok);
+        }
+        if i & 0x9F00_0400 == 0x0F00_0000 || i & 0xDF00_0400 == 0x5F00_0000 {
+            return self.simd_by_elem(i, pc);
         }
         if i & 0x9FF8_0C00 == 0x0F00_0400 {
             return self.simd_modimm(i);

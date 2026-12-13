@@ -28,6 +28,7 @@ pub struct Gpu {
     pub macros: u64,
     pub draws: u64,
     pub copies: u64,
+    indexed: bool,
     /// Depth buffers kept host-side, keyed by zeta GPU address (one f32 per pixel).
     depth: std::collections::HashMap<u64, (usize, Vec<f32>)>,
     pub shader_errors: Vec<String>,
@@ -45,7 +46,7 @@ pub struct Gpu {
 impl Gpu {
     pub fn new() -> Self {
         Gpu { maps: Vec::new(), next_va: 0x4_0000_0000, subch: [0; 8], regs3d: vec![0; 0x1000], regs_dma: vec![0; 0x800], syncpts: vec![0; 192],
-            clears: 0, methods: 0, macros: 0, draws: 0, copies: 0, depth: Default::default(), shader_errors: Vec::new(), cbufs: [[(0, 0); 18]; 5], log: false,
+            clears: 0, methods: 0, macros: 0, draws: 0, copies: 0, indexed: false, depth: Default::default(), shader_errors: Vec::new(), cbufs: [[(0, 0); 18]; 5], log: false,
             mme_code: vec![0; 0x2000], mme_code_ptr: 0, mme_start: vec![0; 0x80], mme_start_ptr: 0, pending_macro: None }
     }
 
@@ -187,6 +188,8 @@ impl Gpu {
                     self.cbufs[stage][idx] = if val & 1 != 0 { (va, self.regs3d[0x8E0]) } else { (0, 0) };
                 }
             }
+            0x5F8 => self.indexed = true,  // index buffer count: next draw is indexed
+            0x35E => self.indexed = false, // vertex count: next draw is non-indexed
             0x47 => self.mme_start_ptr = val as usize,
             0x48 => {
                 if let Some(w) = self.mme_start.get_mut(self.mme_start_ptr) { *w = val; }
@@ -223,14 +226,31 @@ impl Gpu {
             Some(Program { code })
         };
         let (Some(vs), Some(fs)) = (load(self, mem, 1), load(self, mem, 5)) else { return };
-        let first = r[0x35D];
-        let count = r[0x35E];
+        let indexed = std::mem::take(&mut self.indexed);
         let topo = r[0x586] & 0xFFFF;
         self.draws += 1;
+        // vertex ids in submission order
+        let ids: Vec<u32> = if indexed {
+            let ib = ((r[0x5F2] as u64 & 0xFF) << 32) | r[0x5F3] as u64;
+            let isz: u64 = match r[0x5F6] { 0 => 1, 1 => 2, _ => 4 };
+            let (first, count) = (r[0x5F7] as u64, r[0x5F8] as u64);
+            let base = r[0x50D];
+            (first..first + count).filter_map(|k| {
+                let c = self.translate(ib + k * isz)?;
+                Some((mem.read_n(c, isz as usize).ok()? as u32).wrapping_add(base))
+            }).collect()
+        } else {
+            (r[0x35D]..r[0x35D] + r[0x35E]).collect()
+        };
         // --- vertex stage
         let mut cb = CbufReader { gpu: self, mem: &mut *mem, stage: 0 };
         let mut verts: Vec<Thread> = Vec::new();
-        for v in first..first + count {
+        let mut cache: std::collections::HashMap<u32, usize> = Default::default();
+        let mut order: Vec<usize> = Vec::with_capacity(ids.len());
+        for &v in &ids {
+            if let Some(&k) = cache.get(&v) { order.push(k); continue; }
+            cache.insert(v, verts.len());
+            order.push(verts.len());
             let mut t = Thread::new();
             for a in 0..32 {
                 let fmt = r[0x458 + a];
@@ -263,12 +283,42 @@ impl Gpu {
             verts.push(t);
         }
         // --- primitive assembly (triangles, strips, fans)
-        let tris: Vec<[usize; 3]> = match topo {
-            4 => (0..verts.len() / 3).map(|i| [3 * i, 3 * i + 1, 3 * i + 2]).collect(),
-            5 => (2..verts.len()).map(|i| if i % 2 == 0 { [i - 2, i - 1, i] } else { [i - 1, i - 2, i] }).collect(),
-            6 => (2..verts.len()).map(|i| [0, i - 1, i]).collect(),
+        let n = order.len();
+        let tris_idx: Vec<[usize; 3]> = match topo {
+            4 => (0..n / 3).map(|i| [3 * i, 3 * i + 1, 3 * i + 2]).collect(),
+            5 => (2..n).map(|i| if i % 2 == 0 { [i - 2, i - 1, i] } else { [i - 1, i - 2, i] }).collect(),
+            6 => (2..n).map(|i| [0, i - 1, i]).collect(),
             _ => Vec::new(),
         };
+        // near-plane clipping (w > eps) in clip space, then fan triangulation
+        const EPS: f32 = 1e-5;
+        let mut tris: Vec<[Box<[f32; 0x100]>; 3]> = Vec::new();
+        for t3 in tris_idx {
+            let poly: Vec<Box<[f32; 0x100]>> = t3.iter().map(|&k| Box::new(verts[order[k]].attr_out)).collect();
+            let inside = |v: &[f32; 0x100]| v[0x1F] > EPS;
+            let poly = if poly.iter().all(|v| inside(v)) { poly } else {
+                let mut outp = Vec::new();
+                for k in 0..poly.len() {
+                    let (a, b) = (&poly[k], &poly[(k + 1) % poly.len()]);
+                    if inside(a) { outp.push(a.clone()); }
+                    if inside(a) != inside(b) {
+                        let tt = (EPS - a[0x1F]) / (b[0x1F] - a[0x1F]);
+                        let mut c = Box::new([0f32; 0x100]);
+                        for j in 0..0x100 { c[j] = a[j] + (b[j] - a[j]) * tt; }
+                        outp.push(c);
+                    }
+                }
+                outp
+            };
+            for k in 2..poly.len() { tris.push([poly[0].clone(), poly[k - 1].clone(), poly[k].clone()]); }
+        }
+        // culling: front face from window-space winding
+        let cull = if r[0x646] & 1 != 0 { r[0x648] } else { 0 };
+        let front_ccw = r[0x647] != 0x900;
+        // blending for RT0
+        let blend = r[0x4D8] & 1 != 0;
+        let bf = |k: usize| r[0x780 + k];
+        let (bop, bsrc, bdst, aop, asrc, adst) = (bf(1), bf(2), bf(3), bf(4), bf(5), bf(6));
         // render target 0
         let rt = 0x200;
         let rt_va = ((r[rt] as u64 & 0xFF) << 32) | r[rt + 1] as u64;
@@ -295,14 +345,13 @@ impl Gpu {
             }
         };
         let mut zbuf = if ztest || zwrite { cb.gpu.zeta().map(|d| std::mem::take(d)) } else { None };
-        for tri in tris {
+        for tri in &tris {
             // clip-space -> window, plus per-vertex varyings divided by w (0x1F <- 1/w)
             let mut sc = [(0f32, 0f32); 3];
             let mut zw = [0f32; 3];
             let mut vary: Vec<[f32; 0x100]> = Vec::new();
             let mut behind = false;
-            for (k, &vi) in tri.iter().enumerate() {
-                let o = &verts[vi].attr_out;
+            for (k, o) in tri.iter().enumerate() {
                 let cw = o[0x1F];
                 if cw <= 0.0 { behind = true; }
                 let iw = 1.0 / cw;
@@ -316,6 +365,13 @@ impl Gpu {
             if behind { continue; } // no clipping yet
             let area = (sc[1].0 - sc[0].0) * (sc[2].1 - sc[0].1) - (sc[2].0 - sc[0].0) * (sc[1].1 - sc[0].1);
             if area.abs() < 1e-8 { continue; }
+            if cull != 0 {
+                // y grows downward in window space when the viewport flips (sy < 0)
+                let ccw = (area > 0.0) == (sy < 0.0);
+                let front = ccw == front_ccw;
+                let culled = match cull { 0x404 => front, 0x405 => !front, 0x408 => true, _ => false };
+                if culled { continue; }
+            }
             let x0 = sc.iter().map(|p| p.0).fold(f32::MAX, f32::min).floor().max(0.0) as i32;
             let x1 = sc.iter().map(|p| p.0).fold(f32::MIN, f32::max).ceil().min(w as f32) as i32;
             let y0 = sc.iter().map(|p| p.1).fold(f32::MAX, f32::min).floor().max(0.0) as i32;
@@ -344,8 +400,33 @@ impl Gpu {
                         if self_report(&mut cb.gpu.shader_errors, &e) { eprintln!("[gpu] fragment shader: {e}"); }
                         return;
                     }
-                    let px = [0, 1, 2, 3].map(|k| (f32::from_bits(t.r[k]).clamp(0.0, 1.0) * 255.0 + 0.5) as u8);
-                    let _ = cb.mem.write(rt_cpu + addr(x as usize, y as usize), &px);
+                    let mut src = [0, 1, 2, 3].map(|k| f32::from_bits(t.r[k]).clamp(0.0, 1.0));
+                    let pa = rt_cpu + addr(x as usize, y as usize);
+                    if blend {
+                        let d = cb.mem.read_n(pa, 4).unwrap_or(0) as u32;
+                        let dst = [0, 8, 16, 24].map(|s| ((d >> s) & 0xFF) as f32 / 255.0);
+                        let fac = |f: u32, c: usize| -> f32 {
+                            match f {
+                                1 | 0x4000 => 0.0, 2 | 0x4001 => 1.0,
+                                3 | 0x4300 => src[c], 4 | 0x4301 => 1.0 - src[c],
+                                5 | 0x4302 => src[3], 6 | 0x4303 => 1.0 - src[3],
+                                7 | 0x4304 => dst[3], 8 | 0x4305 => 1.0 - dst[3],
+                                9 | 0x4306 => dst[c], 10 | 0x4307 => 1.0 - dst[c],
+                                _ => 1.0,
+                            }
+                        };
+                        let comb = |op: u32, s: f32, d: f32| match op {
+                            2 | 0x800A => s - d, 3 | 0x800B => d - s, 4 | 0x8007 => s.min(d), 5 | 0x8008 => s.max(d), _ => s + d,
+                        };
+                        let mut outc = [0f32; 4];
+                        for c in 0..4 {
+                            let (op, sf, df) = if c < 3 { (bop, bsrc, bdst) } else { (aop, asrc, adst) };
+                            outc[c] = comb(op, src[c] * fac(sf, c), dst[c] * fac(df, c)).clamp(0.0, 1.0);
+                        }
+                        src = outc;
+                    }
+                    let px = src.map(|v| (v * 255.0 + 0.5) as u8);
+                    let _ = cb.mem.write(pa, &px);
                 }
             }
         }
