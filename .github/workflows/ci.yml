@@ -60,7 +60,7 @@ jobs:
       - name: GPU tests on Vulkan (lavapipe)
         run: |
           set -e
-          sudo apt-get install -y -qq mesa-vulkan-drivers > /dev/null
+          sudo apt-get update -qq && sudo apt-get install -y -qq mesa-vulkan-drivers > /dev/null
           E="bin/switchemu"; V="--vulkan"
           px() { python3 -c "import sys;d=open(sys.argv[1],'rb').read();i=d.index(b'255\\n')+4;print(*[list(d[i+3*(int(y)*1280+int(x)):][:3]) for x,y in (p.split(',') for p in sys.argv[2:])])" "$@"; }
           $E homebrew/triangle/triangle.nro --headless --frames 10 --dump tri.ppm $V 2>&1 | grep -E "vk|vulkan|gpu:" | tee o.txt
