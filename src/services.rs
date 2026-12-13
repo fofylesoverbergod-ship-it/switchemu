@@ -151,6 +151,17 @@ pub fn dispatch(k: &mut Kernel, mem: &mut Memory, req: &Req) -> Result<Reply, St
         (n, 1) if n.starts_with("nvdrv") => {
             let (fd, rq) = (req.u32_at(0), req.u32_at(4));
             let mut data = read_in_buf(mem, req)?;
+            if std::env::var("NV_BT").ok().and_then(|v| u32::from_str_radix(&v, 16).ok()) == Some(rq & 0xFFFF) {
+                let (mut fp, lr) = k.svc_frame;
+                let mut bt = vec![lr];
+                for _ in 0..16 {
+                    let (Ok(nfp), Ok(lr)) = (mem.read_n(fp, 8), mem.read_n(fp + 8, 8)) else { break };
+                    if fp == 0 { break; }
+                    bt.push(lr);
+                    fp = nfp;
+                }
+                eprintln!("[nv-bt] ioctl {rq:#x} lr chain {:x?}", bt);
+            }
             let err = k.gfx.nv_ioctl(fd, rq, &mut data);
             if k.ipc_log { eprintln!("[nv] ioctl fd {fd} {rq:#010x}"); }
             if let Some((addr, size)) = out_buf(req) {
@@ -281,14 +292,18 @@ fn write_native_window(mem: &mut Memory, req: &Req) -> Result<u64, String> {
 const FS_NOT_FOUND: u32 = 0x202;
 const FS_EXISTS: u32 = 0x402;
 
-fn host_path(root: &std::path::Path, mem: &mut Memory, req: &Req, which: usize) -> Result<std::path::PathBuf, String> {
+fn host_path(root: &std::path::Path, alias: &Option<(std::path::PathBuf, std::path::PathBuf)>, mem: &mut Memory, req: &Req, which: usize) -> Result<std::path::PathBuf, String> {
     let (addr, size) = req.bufs.x.get(which).copied().ok_or("fs: missing path buffer")?;
     let mut v = vec![0u8; size.min(0x301)];
     mem.read(addr, &mut v).map_err(|f| format!("fs path fault {:#x}", f.0))?;
     let n = v.iter().position(|&c| c == 0).unwrap_or(v.len());
     let s = String::from_utf8_lossy(&v[..n]).into_owned();
     let rel: std::path::PathBuf = s.split('/').filter(|c| !c.is_empty() && *c != "." && *c != "..").collect();
-    Ok(root.join(rel))
+    let p = root.join(rel);
+    if let Some((from, to)) = alias {
+        if &p == from && !p.exists() { return Ok(to.clone()); }
+    }
+    Ok(p)
 }
 
 fn err(code: u32) -> Reply {
@@ -297,9 +312,10 @@ fn err(code: u32) -> Reply {
     r
 }
 
-fn fs_cmd(_k: &mut Kernel, mem: &mut Memory, req: &Req, c: u32, root: &std::path::Path) -> Result<Reply, String> {
+fn fs_cmd(k: &mut Kernel, mem: &mut Memory, req: &Req, c: u32, root: &std::path::Path) -> Result<Reply, String> {
     use std::fs;
-    let p = || host_path(root, mem, req, 0);
+    let alias = k.path_alias.clone().map(|(rel, host)| (root.join(rel), host));
+    let p = || host_path(root, &alias, mem, req, 0);
     let mut p = p;
     Ok(match c {
         0 => {
@@ -313,8 +329,8 @@ fn fs_cmd(_k: &mut Kernel, mem: &mut Memory, req: &Req, c: u32, root: &std::path
         3 => if fs::remove_dir(p()?).is_ok() { Reply::ok() } else { err(FS_NOT_FOUND) },
         4 => if fs::remove_dir_all(p()?).is_ok() { Reply::ok() } else { err(FS_NOT_FOUND) },
         5 | 6 => {
-            let a = host_path(root, mem, req, 0)?;
-            let b = host_path(root, mem, req, 1)?;
+            let a = host_path(root, &alias, mem, req, 0)?;
+            let b = host_path(root, &alias, mem, req, 1)?;
             if fs::rename(a, b).is_ok() { Reply::ok() } else { err(FS_NOT_FOUND) }
         }
         7 => {

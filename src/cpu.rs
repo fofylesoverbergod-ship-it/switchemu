@@ -379,6 +379,19 @@ impl Cpu {
                 if ext && !setf { self.wsp(rd, res) } else { self.w(rd, res) }
                 return Ok(Step::Ok);
             }
+            28 => {
+                // ADC / ADCS / SBC / SBCS
+                let a = self.r(rn);
+                let b = if bit(i, 30) == 1 { !self.r(rm) } else { self.r(rm) };
+                let carry = self.c as u64;
+                let res = if bit(i, 29) == 1 {
+                    self.add_flags(a, b, carry, sf)
+                } else {
+                    mask(a.wrapping_add(b).wrapping_add(carry))
+                };
+                self.w(rd, mask(res));
+                return Ok(Step::Ok);
+            }
             19 => {
                 // CSEL / CSINC / CSINV / CSNEG
                 let res = if self.cond(field(i, 12, 4)) {
@@ -608,6 +621,7 @@ pub fn classify(i: u32) -> u8 {
     if i & 0x7FA0_0000 == 0x1380_0000 { return 16; }
     if i & 0x1F00_0000 == 0x0A00_0000 { return 17; }
     if i & 0x1F20_0000 == 0x0B00_0000 || i & 0x1F20_0000 == 0x0B20_0000 { return 18; }
+    if i & 0x1FE0_FC00 == 0x1A00_0000 { return 28; }
     if i & 0x1FE0_0000 == 0x1A80_0000 { return 19; }
     if i & 0x1FE0_0410 == 0x1A40_0000 { return 20; }
     if i & 0x1F00_0000 == 0x1B00_0000 { return 21; }

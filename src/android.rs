@@ -35,6 +35,8 @@ fn run(path: String, sdmc: String, nce: bool) {
         Err(e) => return log(&format!("[emu] load error: {e}\n")),
     };
     k.romfs = romfs;
+    let game_path = std::path::PathBuf::from(&path);
+    k.path_alias = Some((std::path::PathBuf::from("switch").join(&name), std::fs::canonicalize(&game_path).unwrap_or(game_path)));
     k.sdmc_root = sdmc.into();
     let _ = std::fs::create_dir_all(&k.sdmc_root);
     log(&format!("[emu] started {name} ({})\n", if nce { "native NCE" } else { "interpreter" }));

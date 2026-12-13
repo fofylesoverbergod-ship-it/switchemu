@@ -1,6 +1,6 @@
 //! AES-128 (FIPS-197) with the modes Switch content uses: ECB, CTR and Nintendo-style XTS.
 
-const SBOX: [u8; 256] = {
+pub(crate) const SBOX: [u8; 256] = {
     let mut s = [0u8; 256];
     let mut p: u8 = 1;
     let mut q: u8 = 1;
@@ -20,15 +20,15 @@ const SBOX: [u8; 256] = {
     s
 };
 
-const INV_SBOX: [u8; 256] = {
+pub(crate) const INV_SBOX: [u8; 256] = {
     let mut inv = [0u8; 256];
     let mut i = 0;
     while i < 256 { inv[SBOX[i] as usize] = i as u8; i += 1; }
     inv
 };
 
-fn xtime(b: u8) -> u8 { (b << 1) ^ if b & 0x80 != 0 { 0x1B } else { 0 } }
-fn mul(mut a: u8, mut b: u8) -> u8 {
+pub(crate) fn xtime(b: u8) -> u8 { (b << 1) ^ if b & 0x80 != 0 { 0x1B } else { 0 } }
+pub(crate) fn mul(mut a: u8, mut b: u8) -> u8 {
     let mut r = 0;
     while b != 0 { if b & 1 != 0 { r ^= a; } a = xtime(a); b >>= 1; }
     r
@@ -176,4 +176,31 @@ mod tests {
         xts_decrypt_nintendo(&k1, &k2, &mut ct, 32, be_equiv);
         assert_eq!(ct, vec![0x44u8; 32]);
     }
+}
+
+/// ARMv8 AESE/AESD core: AddRoundKey (xor) was done by the caller; (Inv)ShiftRows + (Inv)SubBytes.
+pub fn aes_round_bytes(b: [u8; 16], decrypt: bool) -> [u8; 16] {
+    let mut o = [0u8; 16];
+    for c in 0..4 {
+        for r in 0..4 {
+            if decrypt {
+                o[((c + r) % 4) * 4 + r] = INV_SBOX[b[c * 4 + r] as usize];
+            } else {
+                o[c * 4 + r] = SBOX[b[((c + r) % 4) * 4 + r] as usize];
+            }
+        }
+    }
+    o
+}
+
+pub fn aes_mix_columns(b: [u8; 16], inverse: bool) -> [u8; 16] {
+    let mut o = [0u8; 16];
+    for c in 0..4 {
+        let a = [b[c * 4], b[c * 4 + 1], b[c * 4 + 2], b[c * 4 + 3]];
+        let m: [u8; 4] = if inverse { [14, 11, 13, 9] } else { [2, 3, 1, 1] };
+        for r in 0..4 {
+            o[c * 4 + r] = mul(a[r], m[0]) ^ mul(a[(r + 1) % 4], m[1]) ^ mul(a[(r + 2) % 4], m[2]) ^ mul(a[(r + 3) % 4], m[3]);
+        }
+    }
+    o
 }

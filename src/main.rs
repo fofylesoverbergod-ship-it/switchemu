@@ -31,6 +31,8 @@ fn main() {
 
     let opt = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
     k.romfs = romfs;
+    let game_path = std::path::PathBuf::from(&args[1]);
+    k.path_alias = Some((std::path::PathBuf::from("switch").join(&name), std::fs::canonicalize(&game_path).unwrap_or(game_path)));
     let wav = opt("--wav");
     if wav.is_some() { k.audio.capture = Some(Vec::new()); }
     if let Some(p) = opt("--romfs") {

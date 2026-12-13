@@ -80,6 +80,12 @@ pub struct Kernel {
     /// applet storages (launch parameters, CreateStorage)
     pub am_storages: Vec<Vec<u8>>,
     pub audio: crate::audio::Audio,
+    pub net: crate::net::Net,
+    /// guest (fp, lr) at the current SVC, for debug backtraces
+    pub svc_frame: (u64, u64),
+    pub trace_range: Option<(u64, u64)>,
+    /// (guest path on the SD card, host file): the running NRO, so romfsInit can open itself
+    pub path_alias: Option<(std::path::PathBuf, std::path::PathBuf)>,
     pub dir_pos: HashMap<u32, usize>,
     pub vsync_event: u32,
     next_vsync: u64,
@@ -133,6 +139,10 @@ impl Kernel {
             romfs: None,
             am_storages: Vec::new(),
             audio: Default::default(),
+            net: Default::default(),
+            svc_frame: (0, 0),
+            trace_range: std::env::var("TRACE_RANGE").ok().and_then(|v| { let (a, b) = v.split_once('-')?; Some((u64::from_str_radix(a, 16).ok()?, u64::from_str_radix(b, 16).ok()?)) }),
+            path_alias: None,
             dir_pos: HashMap::new(),
             vsync_event: 0,
             next_vsync: 0,
@@ -285,7 +295,11 @@ impl Kernel {
             self.threads[cur].cpu.cntpct = self.ticks;
             for _ in 0..SLICE {
                 if trace {
-                    eprintln!("[t{cur}] {:#x}", self.threads[cur].cpu.pc);
+                    let pc = self.threads[cur].cpu.pc;
+                    if self.trace_range.map_or(true, |(lo, hi)| pc >= lo && pc < hi) {
+                        let c = &self.threads[cur].cpu;
+                        eprintln!("[t{cur}] {:#x} x0={:x} x1={:x}", pc, c.x[0], c.x[1]);
+                    }
                 }
                 self.instructions += 1;
                 self.sub_tick += 1;
@@ -378,6 +392,7 @@ impl Kernel {
     }
 
     fn svc(&mut self, id: u16, cpu: &mut Cpu, mem: &mut Memory) -> Result<After, String> {
+        self.svc_frame = (cpu.x[29], cpu.x[30]);
         let x = cpu.x;
         let cur = self.cur;
         match id {

@@ -20,6 +20,7 @@ pub mod bcn;
 pub mod hle;
 pub mod audio;
 pub mod audren;
+pub mod net;
 pub mod services;
 #[cfg(target_os = "android")]
 mod android;
@@ -41,7 +42,7 @@ pub const STACK_TOP: u64 = 0x1000_0000;
 pub const STACK_SIZE: usize = 0x10_0000;
 pub const CONFIG_BASE: u64 = 0x1F10_0000;
 pub const STUBS: u64 = 0x1F20_0000; // +0: svc ExitProcess (main LR), +4: svc ExitThread (thread LR)
-pub const HEAP_SIZE: usize = 0x400_0000; // 64 MiB handed to homebrew via OverrideHeap
+pub const HEAP_SIZE: usize = 0x6000_0000; // 1.5 GiB handed to homebrew via OverrideHeap ("full memory" mode); pages are touched lazily
 
 // Homebrew ABI loader config entry keys.
 const ENTRY_END: u32 = 0;
@@ -117,7 +118,8 @@ pub fn boot(file: &[u8], name: &str, nce: bool) -> Result<(kernel::Kernel, mem::
     // Loader config (what hbloader passes to every NRO).
     mem.map(CONFIG_BASE, 0x1000);
     let argv_addr = CONFIG_BASE + 0x800;
-    mem.write(argv_addr, format!("sdmc:/switch/{name}\0").as_bytes()).unwrap();
+    // trailing "<host>_NXLINK_" makes nxlinkStdio() connect; we turn that stream into the emulator log
+    mem.write(argv_addr, format!("sdmc:/switch/{name} 0100007f_NXLINK_\0").as_bytes()).unwrap();
     let mut cfg = Vec::new();
     cfg.extend(entry(ENTRY_MAIN_THREAD, main_handle as u64, 0));
     cfg.extend(entry(ENTRY_OVERRIDE_HEAP, k.heap_base, HEAP_SIZE as u64));

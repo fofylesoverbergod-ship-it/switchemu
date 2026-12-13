@@ -35,6 +35,17 @@ fn write_out(mem: &mut Memory, req: &Req, d: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+fn auto_out_cap(req: &Req) -> usize {
+    req.bufs.b.iter().chain(req.bufs.c.iter()).map(|b| b.1).max().unwrap_or(0)
+}
+
+fn write_auto_out(mem: &mut Memory, req: &Req, d: &[u8]) -> Result<(), String> {
+    if let Some((addr, size)) = req.bufs.b.iter().chain(req.bufs.c.iter()).find(|b| b.1 > 0).copied() {
+        mem.write(addr, &d[..d.len().min(size)]).map_err(|f| format!("auto out buffer fault {:#x}", f.0))?;
+    }
+    Ok(())
+}
+
 pub fn unix_now() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
 }
@@ -343,8 +354,65 @@ pub fn dispatch(k: &mut Kernel, mem: &mut Memory, req: &Req) -> Result<Option<Re
             Reply::ok()
         }
         ("fatal", _) => return Err(format!("the game called fatal (cmd {}), result {:#x}", req.cmd, req.u64_at(0) as u32)),
-        ("bsd", 0) => Reply::ok().data(&0u32.to_le_bytes()),
-        ("bsd", 2) => Reply::ok().data(&[(-1i32).to_le_bytes(), 100u32.to_le_bytes()].concat()), // Socket: ENETDOWN
+        ("bsd", c) => {
+            let ret = |r: (i32, u32)| Reply::ok().data(&[r.0.to_le_bytes(), r.1.to_le_bytes()].concat());
+            let fd = req.u32_at(0) as i32;
+            match c {
+                0 => Reply::ok().data(&0u32.to_le_bytes()),
+                1 => Reply::ok(),
+                2 | 3 => ret(k.net.socket(req.u32_at(4))),
+                5 => ret((0, 0)),
+                6 => {
+                    let n = req.u32_at(0) as usize;
+                    let inp = crate::services::read_auto_in(mem, req, 0)?;
+                    let mut out = inp.clone();
+                    let mut ready = 0;
+                    for i in 0..n.min(inp.len() / 8) {
+                        let pfd = i32::from_le_bytes(inp[i * 8..i * 8 + 4].try_into().unwrap());
+                        let ev = u16::from_le_bytes([inp[i * 8 + 4], inp[i * 8 + 5]]);
+                        let r = if pfd < 0 { 0 } else { k.net.poll_one(pfd, ev) };
+                        if r != 0 { ready += 1; }
+                        out[i * 8 + 6..i * 8 + 8].copy_from_slice(&r.to_le_bytes());
+                    }
+                    write_auto_out(mem, req, &out)?;
+                    ret((ready, 0))
+                }
+                8 | 9 | 25 => {
+                    let cap = auto_out_cap(req);
+                    let (r, e, d) = k.net.recv(fd, cap);
+                    write_auto_out(mem, req, &d)?;
+                    ret((r, e))
+                }
+                10 | 11 | 24 => {
+                    let d = crate::services::read_auto_in(mem, req, 0)?;
+                    ret(k.net.send(fd, &d))
+                }
+                12 => ret((-1, crate::net::EAGAIN)),
+                14 => {
+                    let a = crate::services::read_auto_in(mem, req, 0)?;
+                    ret(k.net.connect(fd, crate::net::parse_sockaddr(&a)))
+                }
+                15 | 16 => {
+                    let a = crate::net::sockaddr(std::net::SocketAddrV4::new(std::net::Ipv4Addr::new(127, 0, 0, 1), 0));
+                    write_auto_out(mem, req, &a)?;
+                    Reply::ok().data(&[0i32.to_le_bytes(), 0u32.to_le_bytes(), 16u32.to_le_bytes()].concat())
+                }
+                17 => {
+                    write_auto_out(mem, req, &[0u8; 4])?;
+                    Reply::ok().data(&[0i32.to_le_bytes(), 0u32.to_le_bytes(), 4u32.to_le_bytes()].concat())
+                }
+                20 => {
+                    let (cmd, arg) = (req.u32_at(4), req.u32_at(8));
+                    match cmd {
+                        3 => ret((if k.net.is_nonblock(fd) { 4 } else { 0 }, 0)),
+                        4 => { k.net.set_nonblock(fd, arg & 4 != 0); ret((0, 0)) }
+                        _ => ret((0, 0)),
+                    }
+                }
+                26 => ret(k.net.close(fd)),
+                _ => ret((0, 0)),
+            }
+        }
         ("hid", 106) => event(k, false),            // AcquireNpadStyleSetUpdateEventHandle
         ("hid", 121) => Reply::ok().data(&1u64.to_le_bytes()), // GetNpadJoyHoldType
         ("hid", 200) => Reply::ok().data(&[1u32.to_le_bytes(), 0u32.to_le_bytes()].concat()),

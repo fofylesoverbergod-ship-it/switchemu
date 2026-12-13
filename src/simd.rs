@@ -342,8 +342,23 @@ impl Cpu {
         if i & 0x7F20_0000 == 0x1E20_0000 {
             return self.fp_scalar(i, pc);
         }
+        if i & 0xFF3E_0C00 == 0x5E28_0800 || i & 0xFFE0_8C00 == 0x5E00_0000 || i & 0xFFFF_0C00 == 0x4E28_0800 {
+            return self.crypto(i, pc);
+        }
         if i & 0xDF3E_0C00 == 0x5E20_0800 {
             return self.scalar_misc(i, pc);
+        }
+        if i & 0xDF20_0400 == 0x5E20_0400 {
+            // scalar three-same: run the 128-bit vector form, keep the low element
+            let opcode = field(i, 11, 5);
+            let size = field(i, 22, 2);
+            let es = if opcode >= 0b11000 { if size & 1 == 1 { 64 } else { 32 } } else { 8u32 << size };
+            let rd = field(i, 0, 5) as usize;
+            let keep = self.vr[rd];
+            let r = self.simd_dp((i & !0x1000_0000) | 0x4000_0000, pc);
+            if r.is_err() { self.vr[rd] = keep; return r.map_err(|e| e.replace("SIMD", "scalar SIMD")); }
+            self.vr[rd] &= if es == 64 { u64::MAX as u128 } else { (1u128 << es) - 1 };
+            return r;
         }
         if i & 0xDF80_0400 == 0x5F00_0400 && field(i, 19, 4) != 0 {
             // scalar shift by immediate: run the vector form on the low element only
@@ -898,6 +913,31 @@ impl Cpu {
             self.vr[rd] = if q { (self.vr[rd] & u64::MAX as u128) | ((half as u128) << 64) } else { half as u128 };
             return Ok(Step::Ok);
         }
+        if opcode <= 1 && !(opcode == 1 && u) {
+            // REV64 / REV32 / REV16: reverse elements inside each container
+            let cont = match (opcode, u) { (0, false) => 64, (0, true) => 32, _ => 16 };
+            let es = 8u32 << size;
+            if es < cont {
+                let per = cont / es;
+                for k in 0..bits / es {
+                    let base = k / per * per;
+                    set_lane(&mut out, k, es, lane(a, base + (per - 1 - k % per), es));
+                }
+                self.vr[rd] = out & qmask;
+                return Ok(Step::Ok);
+            }
+        }
+        if (opcode, u) == (0b10011, true) && size < 3 {
+            // SHLL/SHLL2: widen each element of the low/high half, shift left by the element size
+            let es = 8u32 << size;
+            let src = if q { a >> 64 } else { a & u64::MAX as u128 };
+            let mut o = 0u128;
+            for k in 0..64 / es {
+                set_lane(&mut o, k, es * 2, lane(src, k, es) << es);
+            }
+            self.vr[rd] = o;
+            return Ok(Step::Ok);
+        }
         if (opcode, u) == (0b10111, false) && size & 1 == 1 {
             let src = if q { (a >> 64) as u64 } else { a as u64 };
             let lo = f32::from_bits(src as u32) as f64;
@@ -977,6 +1017,105 @@ impl Cpu {
             _ => return Err(format!("unimplemented SIMD misc {:#010x} at {:#x}", i, pc)),
         }
         self.vr[rd] = out;
+        Ok(Step::Ok)
+    }
+
+    /// ARMv8 Cryptographic Extension: AES, SHA-1, SHA-256.
+    fn crypto(&mut self, i: u32, pc: u64) -> R {
+        let (rd, rn, rm) = (field(i, 0, 5) as usize, field(i, 5, 5) as usize, field(i, 16, 5) as usize);
+        let w = |v: u128, e: usize| (v >> (32 * e)) as u32;
+        let pack = |e: [u32; 4]| e.iter().enumerate().fold(0u128, |acc, (k, &x)| acc | (x as u128) << (32 * k));
+        let ch = |x: u32, y: u32, z: u32| ((y ^ z) & x) ^ z;
+        let maj = |x: u32, y: u32, z: u32| (x & y) | ((x | y) & z);
+        let par = |x: u32, y: u32, z: u32| x ^ y ^ z;
+        let (d, n, m) = (self.vr[rd], self.vr[rn], self.vr[rm]);
+        if i & 0xFFFF_0C00 == 0x4E28_0800 {
+            let bytes = |v: u128| v.to_le_bytes();
+            let r = match field(i, 12, 5) {
+                0b00100 => crate::crypto::aes_round_bytes((d ^ n).to_le_bytes(), false),
+                0b00101 => crate::crypto::aes_round_bytes((d ^ n).to_le_bytes(), true),
+                0b00110 => crate::crypto::aes_mix_columns(bytes(n), false),
+                0b00111 => crate::crypto::aes_mix_columns(bytes(n), true),
+                _ => return Err(format!("unimplemented AES {:#010x} at {:#x}", i, pc)),
+            };
+            self.vr[rd] = u128::from_le_bytes(r);
+            return Ok(Step::Ok);
+        }
+        if i & 0xFF3E_0C00 == 0x5E28_0800 {
+            // two-register SHA
+            self.vr[rd] = match field(i, 12, 5) {
+                0b00000 => w(n, 0).rotate_left(30) as u128, // SHA1H
+                0b00001 => {
+                    // SHA1SU1
+                    let t = d ^ (n >> 32);
+                    let mut e = [0u32; 4];
+                    for k in 0..3 { e[k] = w(t, k).rotate_left(1); }
+                    e[3] = w(t, 3).rotate_left(1) ^ w(t, 0).rotate_left(2);
+                    pack(e)
+                }
+                0b00010 => {
+                    // SHA256SU0
+                    let t = (d >> 32) | ((w(n, 0) as u128) << 96);
+                    let mut e = [0u32; 4];
+                    for k in 0..4 {
+                        let x = w(t, k);
+                        e[k] = (x.rotate_right(7) ^ x.rotate_right(18) ^ (x >> 3)).wrapping_add(w(d, k));
+                    }
+                    pack(e)
+                }
+                _ => return Err(format!("unimplemented SHA {:#010x} at {:#x}", i, pc)),
+            };
+            return Ok(Step::Ok);
+        }
+        // three-register SHA
+        let op = field(i, 12, 3);
+        self.vr[rd] = match op {
+            0..=2 => {
+                // SHA1C / SHA1P / SHA1M
+                let mut x = d;
+                let mut y = w(n, 0);
+                for e in 0..4 {
+                    let (b, c, dd) = (w(x, 1), w(x, 2), w(x, 3));
+                    let t = match op { 0 => ch(b, c, dd), 1 => par(b, c, dd), _ => maj(b, c, dd) };
+                    y = y.wrapping_add(w(x, 0).rotate_left(5)).wrapping_add(t).wrapping_add(w(m, e));
+                    x = (x & !(0xFFFF_FFFFu128 << 32)) | ((b.rotate_left(30) as u128) << 32);
+                    let top = w(x, 3);
+                    x = (x << 32) | y as u128;
+                    y = top;
+                }
+                x
+            }
+            3 => ((d >> 64) | (n << 64)) ^ d ^ m, // SHA1SU0
+            4 | 5 => {
+                // SHA256H (part1) / SHA256H2
+                let (mut x, mut y) = if op == 4 { (d, n) } else { (n, d) };
+                for e in 0..4 {
+                    let chs = ch(w(y, 0), w(y, 1), w(y, 2));
+                    let mj = maj(w(x, 0), w(x, 1), w(x, 2));
+                    let s1 = { let v = w(y, 0); v.rotate_right(6) ^ v.rotate_right(11) ^ v.rotate_right(25) };
+                    let s0 = { let v = w(x, 0); v.rotate_right(2) ^ v.rotate_right(13) ^ v.rotate_right(22) };
+                    let t = w(y, 3).wrapping_add(s1).wrapping_add(chs).wrapping_add(w(m, e));
+                    let x3 = t.wrapping_add(w(x, 3));
+                    let y3 = t.wrapping_add(s0).wrapping_add(mj);
+                    x = (x & !(0xFFFF_FFFFu128 << 96)) | ((x3 as u128) << 96);
+                    y = (y & !(0xFFFF_FFFFu128 << 96)) | ((y3 as u128) << 96);
+                    let (nx, ny) = ((x << 32) | (y >> 96), (y << 32) | (x >> 96));
+                    x = nx;
+                    y = ny;
+                }
+                if op == 4 { x } else { y }
+            }
+            6 => {
+                // SHA256SU1
+                let t0 = (n >> 32) | ((w(m, 0) as u128) << 96);
+                let mut e = [0u32; 4];
+                let sig = |x: u32| x.rotate_right(17) ^ x.rotate_right(19) ^ (x >> 10);
+                for k in 0..2 { e[k] = sig(w(m, 2 + k)).wrapping_add(w(d, k)).wrapping_add(w(t0, k)); }
+                for k in 2..4 { e[k] = sig(e[k - 2]).wrapping_add(w(d, k)).wrapping_add(w(t0, k)); }
+                pack(e)
+            }
+            _ => return Err(format!("unimplemented SHA {:#010x} at {:#x}", i, pc)),
+        };
         Ok(Step::Ok)
     }
 

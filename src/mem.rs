@@ -4,6 +4,10 @@ use std::ops::{Deref, DerefMut};
 
 pub enum Backing {
     Heap(Vec<u8>),
+    /// Windows: address space reserved up front, committed in 64 KiB chunks on first touch
+    /// (big homebrew heaps would otherwise exceed the commit limit).
+    #[cfg(windows)]
+    Lazy { ptr: *mut u8, len: usize, committed: Vec<u64> },
     #[cfg(any(target_os = "linux", target_os = "android"))]
     Fixed(*mut u8, usize),
 }
@@ -13,6 +17,8 @@ impl Deref for Backing {
     fn deref(&self) -> &[u8] {
         match self {
             Backing::Heap(v) => v,
+            #[cfg(windows)]
+            Backing::Lazy { ptr, len, .. } => unsafe { std::slice::from_raw_parts(*ptr, *len) },
             #[cfg(any(target_os = "linux", target_os = "android"))]
             Backing::Fixed(p, n) => unsafe { std::slice::from_raw_parts(*p, *n) },
         }
@@ -23,14 +29,55 @@ impl DerefMut for Backing {
     fn deref_mut(&mut self) -> &mut [u8] {
         match self {
             Backing::Heap(v) => v,
+            #[cfg(windows)]
+            Backing::Lazy { ptr, len, .. } => unsafe { std::slice::from_raw_parts_mut(*ptr, *len) },
             #[cfg(any(target_os = "linux", target_os = "android"))]
             Backing::Fixed(p, n) => unsafe { std::slice::from_raw_parts_mut(*p, *n) },
         }
     }
 }
 
+#[cfg(windows)]
+unsafe extern "system" {
+    fn VirtualAlloc(addr: *mut u8, size: usize, ty: u32, protect: u32) -> *mut u8;
+    fn VirtualFree(addr: *mut u8, size: usize, ty: u32) -> i32;
+}
+#[cfg(windows)]
+const CHUNK: usize = 1 << 16;
+
+impl Backing {
+    #[cfg(windows)]
+    fn lazy(len: usize) -> Backing {
+        let ptr = unsafe { VirtualAlloc(std::ptr::null_mut(), len, 0x2000 /* MEM_RESERVE */, 0x01 /* PAGE_NOACCESS */) };
+        if ptr.is_null() { panic!("cannot reserve {len:#x} bytes of address space"); }
+        Backing::Lazy { ptr, len, committed: vec![0; len.div_ceil(CHUNK).div_ceil(64)] }
+    }
+
+    /// Makes [off, off+len) accessible.
+    #[inline(always)]
+    fn ensure(&mut self, off: usize, len: usize) {
+        #[cfg(windows)]
+        if let Backing::Lazy { ptr, len: total, committed } = self {
+            let (a, b) = (off / CHUNK, (off + len.max(1) - 1).min(*total - 1) / CHUNK);
+            for c in a..=b {
+                if committed[c / 64] >> (c % 64) & 1 == 0 {
+                    let size = CHUNK.min(*total - c * CHUNK);
+                    let p = unsafe { VirtualAlloc(ptr.add(c * CHUNK), size, 0x1000 /* MEM_COMMIT */, 0x04 /* PAGE_READWRITE */) };
+                    if p.is_null() { panic!("out of memory committing guest heap page at +{:#x}", c * CHUNK); }
+                    committed[c / 64] |= 1 << (c % 64);
+                }
+            }
+        }
+        let _ = (off, len);
+    }
+}
+
 impl Drop for Backing {
     fn drop(&mut self) {
+        #[cfg(windows)]
+        if let Backing::Lazy { ptr, .. } = *self {
+            unsafe { VirtualFree(ptr, 0, 0x8000 /* MEM_RELEASE */) };
+        }
         #[cfg(any(target_os = "linux", target_os = "android"))]
         if let Backing::Fixed(p, n) = *self {
             let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as usize;
@@ -79,6 +126,9 @@ impl Memory {
     }
 
     pub fn map(&mut self, base: u64, size: usize) {
+        #[cfg(windows)]
+        let data = if size >= 0x1000_0000 { Backing::lazy(size) } else { Backing::Heap(vec![0; size]) };
+        #[cfg(not(windows))]
         let data = if self.fixed { Self::map_fixed(base, size) } else { Backing::Heap(vec![0; size]) };
         self.regions.push(Region { base, data });
     }
@@ -101,6 +151,7 @@ impl Memory {
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    #[allow(dead_code)]
     fn map_fixed(_base: u64, size: usize) -> Backing {
         Backing::Heap(vec![0; size])
     }
@@ -111,7 +162,10 @@ impl Memory {
         self.last = [0; 4];
         self.code = 0;
         self.dcache_flush();
-        Some(self.regions.remove(idx).data.to_vec())
+        let mut r = self.regions.remove(idx);
+        let n = r.data.len();
+        r.data.ensure(0, n);
+        Some(r.data.to_vec())
     }
 
     pub fn is_mapped(&self, addr: u64) -> bool {
@@ -134,7 +188,9 @@ impl Memory {
                         self.last[0] = i;
                     }
                     let off = (addr - r.base) as usize;
-                    return Ok((&mut self.regions[i].data, off));
+                    let d = &mut self.regions[i].data;
+                    d.ensure(off, len);
+                    return Ok((d, off));
                 }
             }
         }
@@ -143,7 +199,9 @@ impl Memory {
                 self.last.copy_within(0..3, 1);
                 self.last[0] = i;
                 let off = (addr - r.base) as usize;
-                return Ok((&mut self.regions[i].data, off));
+                let d = &mut self.regions[i].data;
+                d.ensure(off, len);
+                return Ok((d, off));
             }
         }
         Err(Fault(addr))
@@ -152,16 +210,19 @@ impl Memory {
     /// Instruction fetch with its own region cache (code rarely leaves the image).
     #[inline]
     pub fn fetch(&mut self, addr: u64) -> Result<u32, Fault> {
-        if let Some(r) = self.regions.get(self.code) {
+        let code = self.code;
+        if let Some(r) = self.regions.get_mut(code) {
             if Self::hit(r, addr, 4) {
                 let o = (addr - r.base) as usize;
+                r.data.ensure(o, 4);
                 return Ok(u32::from_le_bytes(r.data[o..o + 4].try_into().unwrap()));
             }
         }
-        for (i, r) in self.regions.iter().enumerate() {
+        for (i, r) in self.regions.iter_mut().enumerate() {
             if Self::hit(r, addr, 4) {
                 self.code = i;
                 let o = (addr - r.base) as usize;
+                r.data.ensure(o, 4);
                 return Ok(u32::from_le_bytes(r.data[o..o + 4].try_into().unwrap()));
             }
         }
