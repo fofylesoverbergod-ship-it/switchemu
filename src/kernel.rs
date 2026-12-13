@@ -497,7 +497,7 @@ impl Kernel {
             0x27 => {
                 let mut buf = vec![0u8; x[1] as usize];
                 mem.read(x[0], &mut buf).map_err(|f| format!("OutputDebugString bad ptr {:#x}", f.0))?;
-                print!("{}", String::from_utf8_lossy(&buf));
+                crate::guest_log(&String::from_utf8_lossy(&buf));
                 cpu.x[0] = OK;
             }
             0x29 => {

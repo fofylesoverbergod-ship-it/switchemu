@@ -8,3 +8,9 @@ opt-level = 3
 codegen-units = 1
 lto = "fat"
 panic = "abort"
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"
