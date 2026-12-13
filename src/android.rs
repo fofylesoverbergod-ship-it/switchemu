@@ -35,6 +35,10 @@ fn run(path: String, sdmc: String, nce: bool) {
     k.sdmc_root = sdmc.into();
     let _ = std::fs::create_dir_all(&k.sdmc_root);
     log(&format!("[emu] started {name} ({})\n", if nce { "native NCE" } else { "interpreter" }));
+    match k.gfx.gpu.enable_vulkan() {
+        Ok(dev) => log(&format!("[emu] GPU: Vulkan on {dev}\n")),
+        Err(e) => log(&format!("[emu] GPU: software renderer ({e})\n")),
+    }
     let mut last = Instant::now();
     let mut hook = |k: &mut crate::kernel::Kernel, _m: &mut crate::mem::Memory| -> bool {
         k.buttons = BUTTONS.load(Ordering::Relaxed);
