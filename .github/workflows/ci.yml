@@ -58,6 +58,9 @@ jobs:
           grep -q "2+2=4" sdmc/written_by_switch.txt
           $E homebrew/gpuclear/gpuclear.nro --headless --frames 60 --press PLUS:30:32 --dump gpu.ppm 2>&1 | tee o.txt
           grep -q "deko3d shut down cleanly" o.txt
+          $E homebrew/triangle/triangle.nro --headless --frames 10 --dump tri.ppm 2>&1 | tee o.txt
+          grep -qE "[1-9][0-9]* draws" o.txt
+          python3 -c "import sys;d=open('tri.ppm','rb').read();i=d.index(b'255\\n')+4;px=lambda x,y:list(d[i+3*(y*1280+x):][:3]);r,g,b,c=px(640,100),px(200,640),px(1100,640),px(100,100);print(r,g,b,c);sys.exit(0 if r[0]>200>r[1] and g[1]>200>g[0] and b[2]>200>b[0] and c[0]<50 else 1)"
           grep -qE "gpu: [0-9]+ methods, [1-9][0-9]* clears" o.txt
           python3 -c "import sys;d=open('gpu.ppm','rb').read();p=d[d.index(b'255\\n')+4:][:3];print('pixel',list(p));sys.exit(0 if p[1]==64 and p[2]>p[0] else 1)"
 
@@ -83,6 +86,8 @@ jobs:
             grep -q "PLUS pressed" o.txt
             $E homebrew/gpuclear/gpuclear.nro --headless --frames 60 --press PLUS:30:32 $mode 2>&1 | tee o.txt
             grep -q "deko3d shut down cleanly" o.txt
+            $E homebrew/triangle/triangle.nro --headless --frames 10 --dump tri.ppm $mode 2>&1 | tee o.txt
+            python3 -c "import sys;d=open('tri.ppm','rb').read();i=d.index(b'255\\n')+4;px=lambda x,y:list(d[i+3*(y*1280+x):][:3]);r,g,b,c=px(640,100),px(200,640),px(1100,640),px(100,100);print(r,g,b,c);sys.exit(0 if r[0]>200>r[1] and g[1]>200>g[0] and b[2]>200>b[0] and c[0]<50 else 1)"
           done
 
   android:

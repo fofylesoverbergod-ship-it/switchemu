@@ -108,7 +108,7 @@ fn main() {
     eprintln!("[emu] {} instructions in {:.2}s = {:.1} MIPS", k.instructions, secs, k.instructions as f64 / secs / 1e6);
     eprintln!("[emu] frames presented by guest: {}", k.gfx.frames);
     if k.gfx.gpu.methods > 0 {
-        eprintln!("[emu] gpu: {} methods, {} clears", k.gfx.gpu.methods, k.gfx.gpu.clears);
+        eprintln!("[emu] gpu: {} methods, {} clears, {} draws", k.gfx.gpu.methods, k.gfx.gpu.clears, k.gfx.gpu.draws);
     }
     if let Some(path) = dump {
         let mut ppm = format!("P6\n{} {}\n255\n", gfx::SCREEN_W, gfx::SCREEN_H).into_bytes();

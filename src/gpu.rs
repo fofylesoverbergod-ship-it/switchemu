@@ -23,6 +23,10 @@ pub struct Gpu {
     pub clears: u64,
     pub methods: u64,
     pub macros: u64,
+    pub draws: u64,
+    pub shader_errors: Vec<String>,
+    /// Bound constant buffers per stage: (gpu va, size)
+    pub cbufs: [[(u64, u32); 18]; 5],
     pub log: bool,
     // Maxwell Macro Engine (MME): uploaded programs and their start addresses.
     mme_code: Vec<u32>,
@@ -35,7 +39,7 @@ pub struct Gpu {
 impl Gpu {
     pub fn new() -> Self {
         Gpu { maps: Vec::new(), next_va: 0x4_0000_0000, subch: [0; 8], regs3d: vec![0; 0x1000], syncpts: vec![0; 192],
-            clears: 0, methods: 0, macros: 0, log: false,
+            clears: 0, methods: 0, macros: 0, draws: 0, shader_errors: Vec::new(), cbufs: [[(0, 0); 18]; 5], log: false,
             mme_code: vec![0; 0x2000], mme_code_ptr: 0, mme_start: vec![0; 0x80], mme_start_ptr: 0, pending_macro: None }
     }
 
@@ -154,6 +158,23 @@ impl Gpu {
                 if let Some(w) = self.mme_code.get_mut(self.mme_code_ptr) { *w = val; }
                 self.mme_code_ptr += 1;
             }
+            0x8E4..=0x8F3 => {
+                // CB_DATA: write into the current constant buffer at CB_POS, then advance
+                let va = ((self.regs3d[0x8E1] as u64 & 0xFF) << 32) | self.regs3d[0x8E2] as u64;
+                let pos = self.regs3d[0x8E3];
+                if let Some(cpu) = self.translate(va + pos as u64) { let _ = mem.write_n(cpu, 4, val as u64); }
+                self.regs3d[0x8E3] = pos + 4;
+                return;
+            }
+            0x904..=0x924 if (method - 0x904) % 8 == 0 => {
+                // CB_BIND(stage): valid bit 0, index bits 4-8
+                let stage = (method - 0x904) / 8;
+                let idx = ((val >> 4) & 0x1F) as usize;
+                if stage < 5 && idx < 18 {
+                    let va = ((self.regs3d[0x8E1] as u64 & 0xFF) << 32) | self.regs3d[0x8E2] as u64;
+                    self.cbufs[stage][idx] = if val & 1 != 0 { (va, self.regs3d[0x8E0]) } else { (0, 0) };
+                }
+            }
             0x47 => self.mme_start_ptr = val as usize,
             0x48 => {
                 if let Some(w) = self.mme_start.get_mut(self.mme_start_ptr) { *w = val; }
@@ -168,9 +189,132 @@ impl Gpu {
             eprintln!("[gpu3d] {:#06x} = {:#010x}", method * 4, val);
         }
         match method {
+            0x585 => self.draw(mem),
             CLEAR_SURFACE => self.clear(mem, val),
             m if m == SEMAPHORE_ADDRESS_HIGH + 3 => self.semaphore(mem, val),
             _ => {}
+        }
+    }
+
+    fn draw(&mut self, mem: &mut Memory) {
+        use crate::shader::{self, Interp, Program, Thread};
+        let r = self.regs3d.clone();
+        let region = ((r[0x582] as u64 & 0xFF) << 32) | r[0x583] as u64;
+        let load = |gpu: &Gpu, mem: &mut Memory, st: usize| -> Option<Program> {
+            if r[0x800 + st * 0x10] & 1 == 0 { return None; }
+            let cpu = gpu.translate(region + r[0x801 + st * 0x10] as u64 + 0x50)?;
+            let mut b = vec![0u8; 0x2000];
+            mem.read(cpu, &mut b).ok()?;
+            let mut code: Vec<u64> = b.chunks(8).map(|q| u64::from_le_bytes(q.try_into().unwrap())).collect();
+            // stop after the first EXIT that is followed only by padding
+            if let Some(e) = code.iter().rposition(|&w| w >> 52 == 0xE30) { code.truncate(e + 1); }
+            Some(Program { code })
+        };
+        let (Some(vs), Some(fs)) = (load(self, mem, 1), load(self, mem, 5)) else { return };
+        let first = r[0x35D];
+        let count = r[0x35E];
+        let topo = r[0x586] & 0xFFFF;
+        self.draws += 1;
+        // --- vertex stage
+        let mut cb = CbufReader { gpu: self, mem: &mut *mem, stage: 0 };
+        let mut verts: Vec<Thread> = Vec::new();
+        for v in first..first + count {
+            let mut t = Thread::new();
+            for a in 0..32 {
+                let fmt = r[0x458 + a];
+                if fmt & 0x40 != 0 { continue; } // constant attribute
+                let buf = (fmt & 0x1F) as usize;
+                let off = (fmt >> 7) & 0x3FFF;
+                let size = (fmt >> 21) & 0x3F;
+                let ty = (fmt >> 27) & 7;
+                let n = match size { 0x01 => 4, 0x02 => 3, 0x04 => 2, 0x12 => 1, 0x0A => 4, 0x0B => 2, 0x0D => 2, 0x13 => 4, 0x15 => 2, 0x1D => 1, _ => 0 };
+                let cfg = r[0x700 + buf * 4];
+                if cfg & 0x1000 == 0 { continue; }
+                let stride = (cfg & 0xFFF) as u64;
+                let base = ((r[0x701 + buf * 4] as u64 & 0xFF) << 32) | r[0x702 + buf * 4] as u64;
+                let Some(cpu) = cb.gpu.translate(base + v as u64 * stride + off as u64) else { continue };
+                for k in 0..n {
+                    let val = match (size, ty) {
+                        (0x01 | 0x02 | 0x04 | 0x12, 7) => f32::from_bits(cb.mem.read_n(cpu + 4 * k as u64, 4).unwrap_or(0) as u32),
+                        (0x01 | 0x02 | 0x04 | 0x12, _) => cb.mem.read_n(cpu + 4 * k as u64, 4).unwrap_or(0) as u32 as f32,
+                        (0x0A | 0x1D | 0x0D | 0x0B, 1) => cb.mem.read_n(cpu + k as u64, 1).unwrap_or(0) as f32 / 255.0,
+                        _ => cb.mem.read_n(cpu + k as u64, 1).unwrap_or(0) as f32,
+                    };
+                    t.attr_in[0x20 + a * 4 + k] = val;
+                }
+                if n < 4 { t.attr_in[0x20 + a * 4 + 3] = 1.0; }
+            }
+            match shader::run(&vs, &mut t, None, &mut cb) {
+                Ok(_) => {}
+                Err(e) => { if self_report(&mut cb.gpu.shader_errors, &e) { eprintln!("[gpu] vertex shader: {e}"); } return; }
+            }
+            verts.push(t);
+        }
+        // --- primitive assembly (triangles, strips, fans)
+        let tris: Vec<[usize; 3]> = match topo {
+            4 => (0..verts.len() / 3).map(|i| [3 * i, 3 * i + 1, 3 * i + 2]).collect(),
+            5 => (2..verts.len()).map(|i| if i % 2 == 0 { [i - 2, i - 1, i] } else { [i - 1, i - 2, i] }).collect(),
+            6 => (2..verts.len()).map(|i| [0, i - 1, i]).collect(),
+            _ => Vec::new(),
+        };
+        // render target 0
+        let rt = 0x200;
+        let rt_va = ((r[rt] as u64 & 0xFF) << 32) | r[rt + 1] as u64;
+        let (w, h, tile) = (r[rt + 2] as i32, r[rt + 3] as i32, r[rt + 5]);
+        let Some(rt_cpu) = cb.gpu.translate(rt_va) else { return };
+        let bh = 1usize << ((tile >> 4) & 0xF);
+        let gobs_x = (w as usize * 4).div_ceil(64);
+        let addr = |x: usize, y: usize| -> u64 {
+            let xb = x * 4;
+            ((y / (8 * bh)) * gobs_x * bh * 512 + (xb / 64) * bh * 512 + ((y % (8 * bh)) / 8) * 512
+                + ((xb % 64) / 32) * 256 + ((y % 8) / 2) * 64 + ((xb % 32) / 16) * 32 + (y % 2) * 16 + (xb % 16)) as u64
+        };
+        // viewport 0
+        let vf = |k: usize| f32::from_bits(r[0x280 + k]);
+        let (sx, sy, tx, ty) = (vf(0), vf(1), vf(3), vf(4));
+        for tri in tris {
+            // clip-space -> window, plus per-vertex varyings divided by w (0x1F <- 1/w)
+            let mut sc = [(0f32, 0f32); 3];
+            let mut vary: Vec<[f32; 0x100]> = Vec::new();
+            let mut behind = false;
+            for (k, &vi) in tri.iter().enumerate() {
+                let o = &verts[vi].attr_out;
+                let cw = o[0x1F];
+                if cw <= 0.0 { behind = true; }
+                let iw = 1.0 / cw;
+                sc[k] = (o[0x1C] * iw * sx + tx, o[0x1D] * iw * sy + ty);
+                let mut va = [0f32; 0x100];
+                for j in 0x20..0x100 { va[j] = o[j] * iw; }
+                va[0x1F] = iw;
+                vary.push(va);
+            }
+            if behind { continue; } // no clipping yet
+            let area = (sc[1].0 - sc[0].0) * (sc[2].1 - sc[0].1) - (sc[2].0 - sc[0].0) * (sc[1].1 - sc[0].1);
+            if area.abs() < 1e-8 { continue; }
+            let x0 = sc.iter().map(|p| p.0).fold(f32::MAX, f32::min).floor().max(0.0) as i32;
+            let x1 = sc.iter().map(|p| p.0).fold(f32::MIN, f32::max).ceil().min(w as f32) as i32;
+            let y0 = sc.iter().map(|p| p.1).fold(f32::MAX, f32::min).floor().max(0.0) as i32;
+            let y1 = sc.iter().map(|p| p.1).fold(f32::MIN, f32::max).ceil().min(h as f32) as i32;
+            let edge = |a: (f32, f32), b: (f32, f32), p: (f32, f32)| (b.0 - a.0) * (p.1 - a.1) - (b.1 - a.1) * (p.0 - a.0);
+            let mut t = Thread::new();
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let p = (x as f32 + 0.5, y as f32 + 0.5);
+                    let b0 = edge(sc[1], sc[2], p) / area;
+                    let b1 = edge(sc[2], sc[0], p) / area;
+                    let b2 = 1.0 - b0 - b1;
+                    if b0 < 0.0 || b1 < 0.0 || b2 < 0.0 { continue; }
+                    let ip = Interp { bary: [b0, b1, b2], vary: [&vary[0], &vary[1], &vary[2]], frag_xy: p };
+                    t.r = [0; 256];
+                    cb.stage = 4;
+                    if let Err(e) = shader::run(&fs, &mut t, Some(&ip), &mut cb) {
+                        if self_report(&mut cb.gpu.shader_errors, &e) { eprintln!("[gpu] fragment shader: {e}"); }
+                        return;
+                    }
+                    let px = [0, 1, 2, 3].map(|k| (f32::from_bits(t.r[k]).clamp(0.0, 1.0) * 255.0 + 0.5) as u8);
+                    let _ = cb.mem.write(rt_cpu + addr(x as usize, y as usize), &px);
+                }
+            }
         }
     }
 
@@ -369,5 +513,28 @@ impl Mme {
             next = pc + 1;
         }
         (true, next, None)
+    }
+}
+
+fn self_report(seen: &mut Vec<String>, e: &str) -> bool {
+    if seen.iter().any(|s| s == e) { return false; }
+    seen.push(e.to_string());
+    true
+}
+
+struct CbufReader<'a> {
+    gpu: &'a mut Gpu,
+    mem: &'a mut Memory,
+    stage: usize,
+}
+
+impl crate::shader::Cbuf for CbufReader<'_> {
+    fn read(&mut self, idx: u32, off: u32) -> u32 {
+        let (va, size) = self.gpu.cbufs[self.stage][idx as usize % 18];
+        if va == 0 || off >= size { return 0; }
+        match self.gpu.translate(va + off as u64) {
+            Some(cpu) => self.mem.read_n(cpu, 4).unwrap_or(0) as u32,
+            None => 0,
+        }
     }
 }
