@@ -31,7 +31,8 @@ pub enum Obj {
     Thread(usize),
     Session(u32), // service object id
     Event(bool),
-    SharedMem,
+    /// 0 = hid, 1 = time
+    SharedMem(u8),
     TransferMem,
 }
 
@@ -76,6 +77,8 @@ pub struct Kernel {
     pub sdmc_root: std::path::PathBuf,
     /// The running title's RomFS (fsOpenDataStorageByCurrentProcess).
     pub romfs: Option<Box<dyn crate::nca::Storage>>,
+    /// applet storages (launch parameters, CreateStorage)
+    pub am_storages: Vec<Vec<u8>>,
     pub dir_pos: HashMap<u32, usize>,
     pub vsync_event: u32,
     next_vsync: u64,
@@ -103,6 +106,11 @@ fn deadline(now: u64, ns: u64) -> Option<u64> {
 }
 
 impl Kernel {
+    /// Host folder backing the title's save data (next to the emulated SD card).
+    pub fn save_root(&self) -> std::path::PathBuf {
+        self.sdmc_root.with_file_name("save").join(format!("{:016x}", self.title_id))
+    }
+
     pub fn new(heap_base: u64) -> Self {
         Kernel {
             threads: Vec::new(),
@@ -122,6 +130,7 @@ impl Kernel {
             sampling: 0,
             sdmc_root: std::path::PathBuf::from("sdmc"),
             romfs: None,
+            am_storages: Vec::new(),
             dir_pos: HashMap::new(),
             vsync_event: 0,
             next_vsync: 0,
@@ -452,9 +461,13 @@ impl Kernel {
                 if !mem.is_mapped(x[1]) {
                     mem.map(x[1], x[2] as usize);
                 }
-                if matches!(self.handles.get(&(x[0] as u32)), Some(Obj::SharedMem)) {
-                    self.hid_shmem = Some(x[1]);
-                    crate::hid::write_npad(mem, x[1], self.sampling, self.buttons);
+                match self.handles.get(&(x[0] as u32)) {
+                    Some(Obj::SharedMem(0)) => {
+                        self.hid_shmem = Some(x[1]);
+                        crate::hid::write_npad(mem, x[1], self.sampling, self.buttons);
+                    }
+                    Some(Obj::SharedMem(1)) => crate::hle::write_time_shmem(self, mem, x[1]),
+                    _ => {}
                 }
                 cpu.x[0] = OK;
             }

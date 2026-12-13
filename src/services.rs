@@ -28,6 +28,9 @@ fn generic() -> Reply {
 }
 
 pub fn dispatch(k: &mut Kernel, mem: &mut Memory, req: &Req) -> Result<Reply, String> {
+    if let Some(r) = crate::hle::dispatch(k, mem, req)? {
+        return Ok(r);
+    }
     let kind = req.kind;
     Ok(match (kind, req.cmd) {
         // ---- sm: (service manager) ----
@@ -89,7 +92,7 @@ pub fn dispatch(k: &mut Kernel, mem: &mut Memory, req: &Req) -> Result<Reply, St
                 }
             }
         }
-        ("ICommonStateGetter", 5) => Reply::ok().data(&[1u8]), // GetOperationMode: handheld
+        ("ICommonStateGetter", 5) => Reply::ok().data(&[1u8]), // GetOperationMode: docked (1280x720)
         ("ICommonStateGetter", 6) => Reply::ok().data(&1u32.to_le_bytes()), // GetPerformanceMode
         ("ICommonStateGetter", 9) => Reply::ok().data(&[1u8]), // GetCurrentFocusState: InFocus
         ("IWindowController", 1) => Reply::ok().data(&0x10u64.to_le_bytes()), // GetAppletResourceUserId
@@ -104,7 +107,7 @@ pub fn dispatch(k: &mut Kernel, mem: &mut Memory, req: &Req) -> Result<Reply, St
         // ---- hid ----
         ("hid", 0) => Reply::ok().obj("IAppletResource"),
         ("IAppletResource", 0) => {
-            let h = k.new_handle(Obj::SharedMem);
+            let h = k.new_handle(Obj::SharedMem(0));
             let mut r = Reply::ok();
             r.copy.push(h);
             r
@@ -133,7 +136,8 @@ pub fn dispatch(k: &mut Kernel, mem: &mut Memory, req: &Req) -> Result<Reply, St
         ("IStorage:romfs", 4) => Reply::ok().data(&k.romfs.as_ref().unwrap().size().to_le_bytes()),
 
         // ---- fs: sdmc mapped to a host folder ----
-        ("IFileSystem:sdmc", c) => fs_cmd(k, mem, req, c)?,
+        ("IFileSystem:sdmc", c) => { let root = k.sdmc_root.clone(); fs_cmd(k, mem, req, c, &root)? }
+        ("IFileSystem:save", c) => { let root = k.save_root(); fs_cmd(k, mem, req, c, &root)? }
         (f, c) if f.starts_with("IFile:") => file_cmd(mem, req, &f[6..], c)?,
         (d, c) if d.starts_with("IDirectory:") => dir_cmd(k, mem, req, &d[11..], c)?,
 
@@ -230,7 +234,7 @@ pub fn dispatch(k: &mut Kernel, mem: &mut Memory, req: &Req) -> Result<Reply, St
 fn in_buf(req: &Req) -> Option<(u64, usize)> {
     req.bufs.x.iter().chain(req.bufs.a.iter()).find(|b| b.1 > 0).copied()
 }
-fn out_buf(req: &Req) -> Option<(u64, usize)> {
+pub(crate) fn out_buf(req: &Req) -> Option<(u64, usize)> {
     req.bufs.c.iter().chain(req.bufs.b.iter()).find(|b| b.1 > 0).copied()
 }
 /// The k-th "auto select" input buffer: sent as both an X (pointer) and an A (map) descriptor,
@@ -244,7 +248,7 @@ fn read_auto_in(mem: &mut Memory, req: &Req, k: usize) -> Result<Vec<u8>, String
     Ok(v)
 }
 
-fn read_in_buf(mem: &mut Memory, req: &Req) -> Result<Vec<u8>, String> {
+pub(crate) fn read_in_buf(mem: &mut Memory, req: &Req) -> Result<Vec<u8>, String> {
     let Some((addr, size)) = in_buf(req) else { return Ok(Vec::new()) };
     let mut v = vec![0u8; size];
     mem.read(addr, &mut v).map_err(|f| format!("{} cmd {}: in buffer fault {:#x}", req.kind, req.cmd, f.0))?;
@@ -277,14 +281,14 @@ fn write_native_window(mem: &mut Memory, req: &Req) -> Result<u64, String> {
 const FS_NOT_FOUND: u32 = 0x202;
 const FS_EXISTS: u32 = 0x402;
 
-fn host_path(k: &Kernel, mem: &mut Memory, req: &Req, which: usize) -> Result<std::path::PathBuf, String> {
+fn host_path(root: &std::path::Path, mem: &mut Memory, req: &Req, which: usize) -> Result<std::path::PathBuf, String> {
     let (addr, size) = req.bufs.x.get(which).copied().ok_or("fs: missing path buffer")?;
     let mut v = vec![0u8; size.min(0x301)];
     mem.read(addr, &mut v).map_err(|f| format!("fs path fault {:#x}", f.0))?;
     let n = v.iter().position(|&c| c == 0).unwrap_or(v.len());
     let s = String::from_utf8_lossy(&v[..n]).into_owned();
     let rel: std::path::PathBuf = s.split('/').filter(|c| !c.is_empty() && *c != "." && *c != "..").collect();
-    Ok(k.sdmc_root.join(rel))
+    Ok(root.join(rel))
 }
 
 fn err(code: u32) -> Reply {
@@ -293,9 +297,9 @@ fn err(code: u32) -> Reply {
     r
 }
 
-fn fs_cmd(k: &mut Kernel, mem: &mut Memory, req: &Req, c: u32) -> Result<Reply, String> {
+fn fs_cmd(_k: &mut Kernel, mem: &mut Memory, req: &Req, c: u32, root: &std::path::Path) -> Result<Reply, String> {
     use std::fs;
-    let p = || host_path(k, mem, req, 0);
+    let p = || host_path(root, mem, req, 0);
     let mut p = p;
     Ok(match c {
         0 => {
@@ -309,8 +313,8 @@ fn fs_cmd(k: &mut Kernel, mem: &mut Memory, req: &Req, c: u32) -> Result<Reply, 
         3 => if fs::remove_dir(p()?).is_ok() { Reply::ok() } else { err(FS_NOT_FOUND) },
         4 => if fs::remove_dir_all(p()?).is_ok() { Reply::ok() } else { err(FS_NOT_FOUND) },
         5 | 6 => {
-            let a = host_path(k, mem, req, 0)?;
-            let b = host_path(k, mem, req, 1)?;
+            let a = host_path(root, mem, req, 0)?;
+            let b = host_path(root, mem, req, 1)?;
             if fs::rename(a, b).is_ok() { Reply::ok() } else { err(FS_NOT_FOUND) }
         }
         7 => {
