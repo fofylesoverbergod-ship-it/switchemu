@@ -33,6 +33,7 @@ jobs:
           LIBS=-ldeko3d sh homebrew/build.sh homebrew/depth
           LIBS=-ldeko3d sh homebrew/build.sh homebrew/texture
           LIBS=-ldeko3d sh homebrew/build.sh homebrew/cube
+          LIBS=-ldeko3d sh homebrew/build.sh homebrew/shaderops
       - uses: actions/upload-artifact@v4
         with: { name: homebrew, path: homebrew/*/*.nro }
 
