@@ -61,7 +61,7 @@ fn run(path: String, sdmc: String) {
     log(&format!("[emu] {:.1} MIPS\n", k.instructions as f64 / secs / 1e6));
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_switchemu_Native_start(mut env: JNIEnv, _c: JClass, path: JString, sdmc: JString) -> jboolean {
     let path: String = match env.get_string(&path) { Ok(s) => s.into(), Err(_) => return 0 };
     let sdmc: String = match env.get_string(&sdmc) { Ok(s) => s.into(), Err(_) => return 0 };
@@ -80,23 +80,23 @@ pub extern "system" fn Java_dev_switchemu_Native_start(mut env: JNIEnv, _c: JCla
     1
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_switchemu_Native_stop(_env: JNIEnv, _c: JClass) {
     STOP.store(true, Ordering::SeqCst);
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_switchemu_Native_isRunning(_env: JNIEnv, _c: JClass) -> jboolean {
     RUNNING.load(Ordering::SeqCst) as jboolean
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_switchemu_Native_setButtons(_env: JNIEnv, _c: JClass, b: jlong) {
     BUTTONS.store(b as u64, Ordering::Relaxed);
 }
 
 /// Copies the latest frame into `out` (1280*720 ARGB) if newer than `seen`; returns the frame number.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_switchemu_Native_getFrame(env: JNIEnv, _c: JClass, out: JIntArray, seen: jlong) -> jlong {
     let f = FRAME.lock().unwrap();
     if f.1 > seen && !f.0.is_empty() {
@@ -105,7 +105,7 @@ pub extern "system" fn Java_dev_switchemu_Native_getFrame(env: JNIEnv, _c: JClas
     f.1
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_switchemu_Native_getLog<'a>(env: JNIEnv<'a>, _c: JClass) -> JString<'a> {
     let s = LOG.lock().unwrap().clone();
     env.new_string(s).unwrap_or_default()
