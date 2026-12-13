@@ -9,8 +9,8 @@ fn main() {
         std::process::exit(2);
     }
     let trace = args.iter().any(|a| a == "--trace");
-    let file = std::fs::read(&args[1]).unwrap_or_else(|e| {
-        eprintln!("cannot read {}: {e}", args[1]);
+    let file = switchemu::nca::read_executable(std::path::Path::new(&args[1])).unwrap_or_else(|e| {
+        eprintln!("cannot load {}: {e}", args[1]);
         std::process::exit(1)
     });
 

@@ -13,6 +13,8 @@ pub mod mem;
 pub mod nce;
 pub mod nro;
 pub mod nso;
+pub mod crypto;
+pub mod nca;
 pub mod services;
 #[cfg(target_os = "android")]
 mod android;

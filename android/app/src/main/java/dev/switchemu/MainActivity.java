@@ -16,7 +16,8 @@ import java.io.FileOutputStream;
 import java.io.InputStream;
 
 public class MainActivity extends Activity {
-    private static final int PICK = 1;
+    private static final int PICK = 1, PICK_KEYS = 2;
+    private android.os.ParcelFileDescriptor gameFd; // kept open while a big game file is read in place
     private EmuView view;
     private Button open, openSafe;
     private android.widget.LinearLayout menu;
@@ -31,13 +32,17 @@ public class MainActivity extends Activity {
         menu = new android.widget.LinearLayout(this);
         menu.setOrientation(android.widget.LinearLayout.VERTICAL);
         open = new Button(this);
-        open.setText("Open .nro (fast, native)");
+        open.setText("Open game: .nro .nso .nsp (fast, native)");
         open.setOnClickListener(v -> { nce = true; pick(); });
         openSafe = new Button(this);
-        openSafe.setText("Open .nro (safe, interpreter)");
+        openSafe.setText("Open game (safe, interpreter)");
         openSafe.setOnClickListener(v -> { nce = false; pick(); });
+        Button keys = new Button(this);
+        keys.setText("Import prod.keys / title.keys (from your console)");
+        keys.setOnClickListener(v -> pick(PICK_KEYS));
         menu.addView(open);
         menu.addView(openSafe);
+        menu.addView(keys);
         root.addView(menu, new FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.CENTER));
         setContentView(root);
@@ -46,36 +51,65 @@ public class MainActivity extends Activity {
         menu.setVisibility(Native.isRunning() ? View.GONE : View.VISIBLE);
     }
 
-    private void pick() {
+    private void pick() { pick(PICK); }
+
+    private void pick(int code) {
         Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
         i.addCategory(Intent.CATEGORY_OPENABLE);
         i.setType("*/*");
-        startActivityForResult(i, PICK);
+        startActivityForResult(i, code);
+    }
+
+    private File sdmcDir() {
+        File sdmc = getExternalFilesDir("sdmc");
+        if (sdmc == null) sdmc = new File(getFilesDir(), "sdmc");
+        sdmc.mkdirs();
+        return sdmc;
+    }
+
+    private void copy(Uri uri, File dst) throws java.io.IOException {
+        try (InputStream in = getContentResolver().openInputStream(uri);
+             FileOutputStream out = new FileOutputStream(dst)) {
+            byte[] buf = new byte[1 << 16];
+            int n;
+            while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+        }
     }
 
     @Override
     protected void onActivityResult(int req, int res, Intent data) {
         super.onActivityResult(req, res, data);
-        if (req != PICK || res != RESULT_OK || data == null) return;
+        if ((req != PICK && req != PICK_KEYS) || res != RESULT_OK || data == null) return;
         try {
             Uri uri = data.getData();
             String name = "app.nro";
+            long size = -1;
             try (Cursor c = getContentResolver().query(uri, null, null, null, null)) {
                 if (c != null && c.moveToFirst()) {
                     int idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME);
                     if (idx >= 0) name = c.getString(idx);
+                    int sidx = c.getColumnIndex(OpenableColumns.SIZE);
+                    if (sidx >= 0 && !c.isNull(sidx)) size = c.getLong(sidx);
                 }
             }
-            File dst = new File(getFilesDir(), name.replace('/', '_'));
-            try (InputStream in = getContentResolver().openInputStream(uri);
-                 FileOutputStream out = new FileOutputStream(dst)) {
-                byte[] buf = new byte[1 << 16];
-                int n;
-                while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+            File sdmc = sdmcDir();
+            if (req == PICK_KEYS) {
+                String target = name.toLowerCase().contains("title") ? "title.keys" : "prod.keys";
+                copy(uri, new File(sdmc, target));
+                Toast.makeText(this, "imported " + target, Toast.LENGTH_SHORT).show();
+                return;
             }
-            File sdmc = getExternalFilesDir("sdmc");
-            if (sdmc == null) sdmc = new File(getFilesDir(), "sdmc");
-            if (Native.start(dst.getAbsolutePath(), sdmc.getAbsolutePath(), nce)) {
+            String path;
+            if (size > 64L * 1024 * 1024) {
+                // big game files are read in place through the file descriptor
+                gameFd = getContentResolver().openFileDescriptor(uri, "r");
+                path = "/proc/self/fd/" + gameFd.getFd();
+            } else {
+                File dst = new File(getFilesDir(), name.replace('/', '_'));
+                copy(uri, dst);
+                path = dst.getAbsolutePath();
+            }
+            if (Native.start(path, sdmc.getAbsolutePath(), nce)) {
                 menu.setVisibility(View.GONE);
             } else {
                 Toast.makeText(this, "emulator already running", Toast.LENGTH_SHORT).show();

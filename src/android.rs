@@ -23,9 +23,11 @@ pub fn log(s: &str) {
 }
 
 fn run(path: String, sdmc: String, nce: bool) {
-    let data = match std::fs::read(&path) {
+    // keys (prod.keys / title.keys) are looked up in the emulated SD card folder too
+    if std::env::var_os("SWITCHEMU_KEYS").is_none() { unsafe { std::env::set_var("SWITCHEMU_KEYS", &sdmc) }; }
+    let data = match crate::nca::read_executable(std::path::Path::new(&path)) {
         Ok(d) => d,
-        Err(e) => return log(&format!("[emu] cannot read {path}: {e}\n")),
+        Err(e) => return log(&format!("[emu] cannot load {path}: {e}\n")),
     };
     let name = std::path::Path::new(&path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let (mut k, mut mem) = match crate::boot(&data, &name, nce) {
