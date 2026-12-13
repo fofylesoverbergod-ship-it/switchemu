@@ -226,6 +226,18 @@ impl Gpu {
             Some(Program { code })
         };
         let (Some(vs), Some(fs)) = (load(self, mem, 1), load(self, mem, 5)) else { return };
+        if let Ok(dir) = std::env::var("SWITCHEMU_SPV_DUMP") {
+            for (p, st, name) in [(&vs, crate::spirv::Stage::Vertex, "vs"), (&fs, crate::spirv::Stage::Fragment, "fs")] {
+                match crate::spirv::translate(&p.code, st) {
+                    Ok((words, _)) => {
+                        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+                        let h = p.code.iter().fold(0xcbf29ce484222325u64, |h, &w| (h ^ w).wrapping_mul(0x100000001b3));
+                        let _ = std::fs::write(format!("{dir}/{name}_{h:016x}.spv"), bytes);
+                    }
+                    Err(e) => eprintln!("[spirv] {name}: {e}"),
+                }
+            }
+        }
         let indexed = std::mem::take(&mut self.indexed);
         let topo = r[0x586] & 0xFFFF;
         self.draws += 1;

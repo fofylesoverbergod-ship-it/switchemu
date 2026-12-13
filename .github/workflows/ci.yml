@@ -46,6 +46,17 @@ jobs:
         with: { name: switchemu-linux, path: bin }
       - uses: actions/download-artifact@v4
         with: { name: homebrew, path: homebrew }
+      - name: validate translated shaders (Maxwell -> SPIR-V)
+        run: |
+          set -e
+          sudo apt-get install -y -qq spirv-tools > /dev/null
+          E=bin/switchemu; chmod +x $E
+          mkdir -p spv
+          for t in triangle depth texture cube shaderops; do
+            SWITCHEMU_SPV_DUMP=spv $E homebrew/$t/$t.nro --headless --frames 2 2>&1 | grep spirv || true
+          done
+          ls spv
+          for f in spv/*.spv; do echo "== $f"; spirv-val --target-env vulkan1.1 $f; done
       - name: run homebrew in the emulator
         run: |
           set -e
