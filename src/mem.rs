@@ -4,9 +4,13 @@ pub struct Region {
     pub data: Vec<u8>,
 }
 
+const DCACHE: usize = 1 << 12;
+
 pub struct Memory {
     pub regions: Vec<Region>,
-    last: usize,
+    last: [usize; 4], // recently used data regions, most recent first
+    code: usize,      // region of the last instruction fetch
+    dcache: Vec<(u64, u32, u8)>, // direct-mapped decode cache: (pc, insn, class)
 }
 
 #[derive(Debug)]
@@ -14,7 +18,23 @@ pub struct Fault(pub u64);
 
 impl Memory {
     pub fn new() -> Self {
-        Memory { regions: Vec::new(), last: 0 }
+        Memory { regions: Vec::new(), last: [0; 4], code: 0, dcache: vec![(u64::MAX, 0, 0); DCACHE] }
+    }
+
+    #[inline(always)]
+    pub fn dcache_get(&self, pc: u64) -> Option<(u32, u8)> {
+        let e = self.dcache[((pc >> 2) as usize) & (DCACHE - 1)];
+        if e.0 == pc { Some((e.1, e.2)) } else { None }
+    }
+
+    #[inline(always)]
+    pub fn dcache_put(&mut self, pc: u64, insn: u32, class: u8) {
+        self.dcache[((pc >> 2) as usize) & (DCACHE - 1)] = (pc, insn, class);
+    }
+
+    /// Drop cached decodes (call when code memory may have changed).
+    pub fn dcache_flush(&mut self) {
+        self.dcache.iter_mut().for_each(|e| e.0 = u64::MAX);
     }
 
     pub fn map(&mut self, base: u64, size: usize) {
@@ -24,7 +44,9 @@ impl Memory {
     // Remove the region starting exactly at `base`; returns its bytes.
     pub fn unmap(&mut self, base: u64) -> Option<Vec<u8>> {
         let idx = self.regions.iter().position(|r| r.base == base)?;
-        self.last = 0;
+        self.last = [0; 4];
+        self.code = 0;
+        self.dcache_flush();
         Some(self.regions.remove(idx).data)
     }
 
@@ -32,19 +54,51 @@ impl Memory {
         self.regions.iter().any(|r| addr >= r.base && addr < r.base + r.data.len() as u64)
     }
 
+    #[inline(always)]
+    fn hit(r: &Region, addr: u64, len: usize) -> bool {
+        addr.wrapping_sub(r.base) < r.data.len() as u64 && addr + len as u64 <= r.base + r.data.len() as u64
+    }
+
+    #[inline]
     fn find(&mut self, addr: u64, len: usize) -> Result<(&mut Vec<u8>, usize), Fault> {
-        // Fast path: most accesses hit the same region as the previous one.
-        if let Some(r) = self.regions.get(self.last) {
-            if addr >= r.base && addr + len as u64 <= r.base + r.data.len() as u64 {
-                let off = (addr - r.base) as usize;
-                return Ok((&mut self.regions[self.last].data, off));
+        for k in 0..4 {
+            let i = self.last[k];
+            if let Some(r) = self.regions.get(i) {
+                if Self::hit(r, addr, len) {
+                    if k != 0 {
+                        self.last.copy_within(0..k, 1);
+                        self.last[0] = i;
+                    }
+                    let off = (addr - r.base) as usize;
+                    return Ok((&mut self.regions[i].data, off));
+                }
             }
         }
         for (i, r) in self.regions.iter().enumerate() {
-            if addr >= r.base && addr + len as u64 <= r.base + r.data.len() as u64 {
-                self.last = i;
+            if Self::hit(r, addr, len) {
+                self.last.copy_within(0..3, 1);
+                self.last[0] = i;
                 let off = (addr - r.base) as usize;
                 return Ok((&mut self.regions[i].data, off));
+            }
+        }
+        Err(Fault(addr))
+    }
+
+    /// Instruction fetch with its own region cache (code rarely leaves the image).
+    #[inline]
+    pub fn fetch(&mut self, addr: u64) -> Result<u32, Fault> {
+        if let Some(r) = self.regions.get(self.code) {
+            if Self::hit(r, addr, 4) {
+                let o = (addr - r.base) as usize;
+                return Ok(u32::from_le_bytes(r.data[o..o + 4].try_into().unwrap()));
+            }
+        }
+        for (i, r) in self.regions.iter().enumerate() {
+            if Self::hit(r, addr, 4) {
+                self.code = i;
+                let o = (addr - r.base) as usize;
+                return Ok(u32::from_le_bytes(r.data[o..o + 4].try_into().unwrap()));
             }
         }
         Err(Fault(addr))
@@ -78,7 +132,10 @@ impl Memory {
         })
     }
 
+    #[inline]
     pub fn write_n(&mut self, addr: u64, size: usize, v: u64) -> Result<(), Fault> {
-        self.write(addr, &v.to_le_bytes()[..size])
+        let (d, o) = self.find(addr, size)?;
+        d[o..o + size].copy_from_slice(&v.to_le_bytes()[..size]);
+        Ok(())
     }
 }

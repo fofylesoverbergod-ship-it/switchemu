@@ -108,6 +108,7 @@ impl Cpu {
         mem.write(addr, &v.to_le_bytes()[..size])
     }
 
+    #[inline(never)]
     pub(super) fn simd_ldst(&mut self, mem: &mut Memory, i: u32, pc: u64) -> R {
         let rt = field(i, 0, 5);
         let rn = field(i, 5, 5);
@@ -272,6 +273,7 @@ impl Cpu {
         Err(format!("unimplemented SIMD load/store {:#010x} at {:#x}", i, pc))
     }
 
+    #[inline(never)]
     pub(super) fn simd_dp(&mut self, i: u32, pc: u64) -> R {
         let unimpl = || Err(format!("unimplemented SIMD/FP {:#010x} at {:#x}", i, pc));
         if i & 0x7F00_0000 == 0x1F00_0000 {
