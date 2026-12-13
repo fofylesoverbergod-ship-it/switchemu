@@ -68,6 +68,8 @@ jobs:
           python3 -c "import sys;d=open('t.ppm','rb').read();i=d.index(b'255\\n')+4;px=lambda x,y:list(d[i+3*(y*1280+x):][:3]);q=[px(450,250),px(800,250),px(450,450),px(800,450)];print(q);sys.exit(0 if q==[[255,0,0],[0,255,0],[0,0,255],[255,255,255]] else 1)"
           $E homebrew/cube/cube.nro --headless --frames 4 --dump c.ppm 2>&1 | tee o.txt
           python3 -c "import sys;d=open('c.ppm','rb').read();i=d.index(b'255\\n')+4;px=lambda x,y:list(d[i+3*(y*1280+x):][:3]);o,c=px(100,100),px(640,360);print(o,c);sys.exit(0 if all(abs(v-141)<4 for v in o) and c[2]>200 and c[1]>100 and c[0]<120 else 1)"
+          $E homebrew/shaderops/shaderops.nro --headless --frames 2 --dump s.ppm 2>&1 | tee o.txt
+          python3 homebrew/shaderops/check.py s.ppm
           $E homebrew/depth/depth.nro --headless --frames 5 --dump d.ppm 2>&1 | tee o.txt
           python3 -c "import sys;d=open('d.ppm','rb').read();i=d.index(b'255\\n')+4;px=lambda x,y:list(d[i+3*(y*1280+x):][:3]);a,b,c=px(640,250),px(560,500),px(640,650);print(a,b,c);sys.exit(0 if a==[0,0,255] and b==[255,0,0] and c==[0,255,0] else 1)"
           python3 -c "import sys;d=open('tri.ppm','rb').read();i=d.index(b'255\\n')+4;px=lambda x,y:list(d[i+3*(y*1280+x):][:3]);r,g,b,c=px(640,100),px(200,640),px(1100,640),px(100,100);print(r,g,b,c);sys.exit(0 if r[0]>200>r[1] and g[1]>200>g[0] and b[2]>200>b[0] and c[0]<50 else 1)"
@@ -101,6 +103,8 @@ jobs:
             python3 -c "import sys;d=open('t.ppm','rb').read();i=d.index(b'255\\n')+4;px=lambda x,y:list(d[i+3*(y*1280+x):][:3]);q=[px(450,250),px(800,250),px(450,450),px(800,450)];print(q);sys.exit(0 if q==[[255,0,0],[0,255,0],[0,0,255],[255,255,255]] else 1)"
             $E homebrew/cube/cube.nro --headless --frames 4 --dump c.ppm $mode 2>&1 | tee o.txt
             python3 -c "import sys;d=open('c.ppm','rb').read();i=d.index(b'255\\n')+4;px=lambda x,y:list(d[i+3*(y*1280+x):][:3]);o,c=px(100,100),px(640,360);print(o,c);sys.exit(0 if all(abs(v-141)<4 for v in o) and c[2]>200 and c[1]>100 and c[0]<120 else 1)"
+            $E homebrew/shaderops/shaderops.nro --headless --frames 2 --dump s.ppm $mode 2>&1 | tee o.txt
+            python3 homebrew/shaderops/check.py s.ppm
             $E homebrew/depth/depth.nro --headless --frames 5 --dump d.ppm $mode 2>&1 | tee o.txt
             python3 -c "import sys;d=open('d.ppm','rb').read();i=d.index(b'255\\n')+4;px=lambda x,y:list(d[i+3*(y*1280+x):][:3]);a,b,c=px(640,250),px(560,500),px(640,650);print(a,b,c);sys.exit(0 if a==[0,0,255] and b==[255,0,0] and c==[0,255,0] else 1)"
             python3 -c "import sys;d=open('tri.ppm','rb').read();i=d.index(b'255\\n')+4;px=lambda x,y:list(d[i+3*(y*1280+x):][:3]);r,g,b,c=px(640,100),px(200,640),px(1100,640),px(100,100);print(r,g,b,c);sys.exit(0 if r[0]>200>r[1] and g[1]>200>g[0] and b[2]>200>b[0] and c[0]<50 else 1)"

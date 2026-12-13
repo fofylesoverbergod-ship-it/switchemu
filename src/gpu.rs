@@ -252,6 +252,7 @@ impl Gpu {
             cache.insert(v, verts.len());
             order.push(verts.len());
             let mut t = Thread::new();
+            t.vertex_id = v;
             for a in 0..32 {
                 let fmt = r[0x458 + a];
                 if fmt & 0x40 != 0 { continue; } // constant attribute
@@ -280,6 +281,7 @@ impl Gpu {
                 Ok(_) => {}
                 Err(e) => { if self_report(&mut cb.gpu.shader_errors, &e) { eprintln!("[gpu] vertex shader: {e}"); } return; }
             }
+            if std::env::var("GPU_VTX").is_ok() { eprintln!("[vtx] id {v} pos {:?}", &t.attr_out[0x1C..0x20]); }
             verts.push(t);
         }
         // --- primitive assembly (triangles, strips, fans)
@@ -395,11 +397,13 @@ impl Gpu {
                     }
                     let ip = Interp { bary: [b0, b1, b2], vary: [&vary[0], &vary[1], &vary[2]], frag_xy: p };
                     t.r = [0; 256];
+                    crate::shader::TRACE.with(|c| c.set(std::env::var("SHADER_TRACE").map(|v| v == format!("{x},{y}")).unwrap_or(false)));
                     cb.stage = 4;
                     if let Err(e) = shader::run(&fs, &mut t, Some(&ip), &mut cb) {
                         if self_report(&mut cb.gpu.shader_errors, &e) { eprintln!("[gpu] fragment shader: {e}"); }
                         return;
                     }
+                    if std::mem::take(&mut t.killed) { continue; }
                     let mut src = [0, 1, 2, 3].map(|k| f32::from_bits(t.r[k]).clamp(0.0, 1.0));
                     let pa = rt_cpu + addr(x as usize, y as usize);
                     if blend {
