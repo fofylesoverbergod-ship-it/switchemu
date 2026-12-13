@@ -345,6 +345,17 @@ impl Cpu {
         if i & 0xDF3E_0C00 == 0x5E20_0800 {
             return self.scalar_misc(i, pc);
         }
+        if i & 0xDF80_0400 == 0x5F00_0400 && field(i, 19, 4) != 0 {
+            // scalar shift by immediate: run the vector form on the low element only
+            let es = if field(i, 22, 1) == 1 { 64 } else if field(i, 21, 1) == 1 { 32 } else if field(i, 20, 1) == 1 { 16 } else { 8 };
+            let rd = field(i, 0, 5) as usize;
+            let keep = self.vr[rd];
+            let r = self.simd_dp((i & !0x1000_0000) | 0x4000_0000, pc);
+            if r.is_err() { self.vr[rd] = keep; return r; }
+            let mask = if es == 64 { u64::MAX as u128 } else { (1u128 << es) - 1 };
+            self.vr[rd] &= mask;
+            return r;
+        }
         if i & 0x7F20_0000 == 0x1E00_0000 && field(i, 22, 2) < 2 {
             // Conversions between FP and fixed-point: SCVTF/UCVTF (rmode 00, opc 010/011), FCVTZS/FCVTZU (rmode 11, opc 000/001)
             let es = if field(i, 22, 2) == 0 { 32 } else { 64 };
@@ -877,6 +888,24 @@ impl Cpu {
         let qmask = if q { u128::MAX } else { u64::MAX as u128 };
         let mut out = 0u128;
 
+        // FCVTN/FCVTXN (narrow, writes the low or high half) and FCVTL (widen from the low or high half)
+        if matches!((opcode, u), (0b10110, _)) && size < 2 {
+            let mut half = 0u64;
+            for k in 0..2 {
+                let x = if size & 1 == 1 { f64::from_bits(lane(a, k, 64)) as f32 } else { half_to_f32(0) };
+                half |= (x.to_bits() as u64) << (32 * k);
+            }
+            self.vr[rd] = if q { (self.vr[rd] & u64::MAX as u128) | ((half as u128) << 64) } else { half as u128 };
+            return Ok(Step::Ok);
+        }
+        if (opcode, u) == (0b10111, false) && size & 1 == 1 {
+            let src = if q { (a >> 64) as u64 } else { a as u64 };
+            let lo = f32::from_bits(src as u32) as f64;
+            let hi = f32::from_bits((src >> 32) as u32) as f64;
+            self.vr[rd] = lo.to_bits() as u128 | ((hi.to_bits() as u128) << 64);
+            return Ok(Step::Ok);
+        }
+
         match (opcode, u) {
             (0b00101, false) if size == 0 => {
                 for k in 0..bits / 8 {
@@ -1099,3 +1128,6 @@ mod tests {
 fn src_keep_low(v: u128) -> u128 {
     v & (u64::MAX as u128)
 }
+
+/// Half-precision narrowing is not used by games we run yet; placeholder conversion.
+fn half_to_f32(_h: u16) -> f32 { 0.0 }

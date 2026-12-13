@@ -450,6 +450,14 @@ impl Cpu {
                     2 if !sf => (a as u32).swap_bytes() as u64,
                     3 if sf => a.swap_bytes(),
                     4 => if sf { a.leading_zeros() as u64 } else { (a as u32).leading_zeros() as u64 },
+                    1 => ((a & 0x00FF_00FF_00FF_00FF) << 8) | ((a >> 8) & 0x00FF_00FF_00FF_00FF), // REV16
+                    2 if sf => ((a as u32).swap_bytes() as u64) | (((a >> 32) as u32).swap_bytes() as u64) << 32, // REV32
+                    5 => { // CLS
+                        let w = if sf { 64 } else { 32 };
+                        let x = if sf { a } else { a << 32 };
+                        let ones = if (x as i64) < 0 { (!x).leading_zeros() } else { x.leading_zeros() };
+                        (ones.min(w) - 1) as u64
+                    }
                     _ => return Err(format!("unknown 1-source {:#010x} at {:#x}", i, pc)),
                 };
                 self.w(rd, res);

@@ -132,6 +132,26 @@ impl Gfx {
                 // UNMAP_BUFFER {offset}
                 self.gpu.unmap(rd64(data, 0));
             }
+            ("/dev/nvhost-ctrl-gpu", 0x4705) => {
+                // GET_CHARACTERISTICS: the Tegra X1's GM20B
+                let words: [u32; 40] = [
+                    0x120, 0xB, 0xA1, 1, 0x40000, 0, 0, 0, 2, 0x20, 0x20000, 0x20000, 27, 0x30000, 1, 0x503, 0x503, 0x80, 40, 0,
+                    0x55, 0, 0x902D, 0xB197, 0xB1C0, 0xB06F, 0xA140, 0xB0B5, 1, 0, 2, 1, 0, 1, 0x21D70, 0, 0x3032_6D67, 0x62, 0, 0,
+                ];
+                if data.len() < 0xB0 { data.resize(0xB0, 0); }
+                data[0..8].copy_from_slice(&0xA0u64.to_le_bytes());
+                for (k, w) in words.iter().enumerate() { put(data, 0x10 + 4 * k, *w); }
+            }
+            ("/dev/nvhost-ctrl-gpu", 0x4706) => put(data, 0x10, 0x3), // GET_TPC_MASKS
+            ("/dev/nvhost-ctrl-gpu", 0x4701) => put(data, 0, 0x1A00), // ZCULL_GET_CTX_SIZE
+            ("/dev/nvhost-ctrl-gpu", 0x4702) => {
+                for (k, w) in [0x20u32, 0x20, 0x400, 0x800, 0x20, 0x20, 0xC0, 0x20, 0x40, 0x10].iter().enumerate() { put(data, 4 * k, *w); }
+            }
+            ("/dev/nvhost-ctrl-gpu", 0x4714) => { // GET_GPU_TIME
+                if data.len() < 0x10 { data.resize(0x10, 0); }
+                let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0);
+                data[0..8].copy_from_slice(&t.to_le_bytes());
+            }
             ("/dev/nvhost-gpu", 0x481A) => {
                 // ALLOC_GPFIFO_EX2 -> fence {id, value} at 0xC
                 put(data, 0xC, GPU_SYNCPT);
