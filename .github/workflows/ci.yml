@@ -27,7 +27,9 @@ jobs:
       - run: for d in fptest threads gfxtest; do sh homebrew/build.sh homebrew/$d; done
       - run: |
           [ -f /opt/devkitpro/libnx/lib/libdeko3d.a ] || dkp-pacman -S --noconfirm deko3d
+          command -v uam || [ -x /opt/devkitpro/tools/bin/uam ] || dkp-pacman -S --noconfirm uam
           LIBS=-ldeko3d sh homebrew/build.sh homebrew/gpuclear
+          LIBS=-ldeko3d sh homebrew/build.sh homebrew/triangle
       - uses: actions/upload-artifact@v4
         with: { name: homebrew, path: homebrew/*/*.nro }
 
