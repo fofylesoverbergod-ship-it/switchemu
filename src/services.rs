@@ -352,6 +352,19 @@ fn fs_cmd(k: &mut Kernel, mem: &mut Memory, req: &Req, c: u32, root: &std::path:
         }
         10 => Reply::ok(),
         11 | 12 => Reply::ok().data(&(32u64 << 30).to_le_bytes()),
+        14 => {
+            // GetFileTimeStampRaw: created, modified, accessed (POSIX seconds), is_local_time
+            let path = p()?;
+            let Ok(m) = fs::metadata(&path) else { return Ok(err(FS_NOT_FOUND)) };
+            let secs = |t: std::io::Result<std::time::SystemTime>| t.ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0);
+            let mut d = [0u8; 0x20];
+            d[0..8].copy_from_slice(&secs(m.created()).to_le_bytes());
+            d[8..16].copy_from_slice(&secs(m.modified()).to_le_bytes());
+            d[16..24].copy_from_slice(&secs(m.accessed()).to_le_bytes());
+            d[24] = 1;
+            Reply::ok().data(&d)
+        }
         _ => generic(),
     })
 }
