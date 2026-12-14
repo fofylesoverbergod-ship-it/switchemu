@@ -334,7 +334,7 @@ impl Gpu {
                 let off = (fmt >> 7) & 0x3FFF;
                 let size = (fmt >> 21) & 0x3F;
                 let ty = (fmt >> 27) & 7;
-                let n = match size { 0x01 => 4, 0x02 => 3, 0x04 => 2, 0x12 => 1, 0x0A => 4, 0x0B => 2, 0x0D => 2, 0x13 => 4, 0x15 => 2, 0x1D => 1, _ => 0 };
+                let n = match size { 0x01 => 4, 0x02 => 3, 0x03 => 4, 0x04 => 2, 0x0F => 2, 0x12 => 1, 0x1B => 1, 0x0A => 4, 0x0B => 2, 0x0D => 2, 0x13 => 4, 0x15 => 2, 0x1D => 1, _ => 0 };
                 let cfg = r[0x700 + buf * 4];
                 if cfg & 0x1000 == 0 { continue; }
                 let stride = (cfg & 0xFFF) as u64;
@@ -344,7 +344,16 @@ impl Gpu {
                     let val = match (size, ty) {
                         (0x01 | 0x02 | 0x04 | 0x12, 7) => f32::from_bits(cb.mem.read_n(cpu + 4 * k as u64, 4).unwrap_or(0) as u32),
                         (0x01 | 0x02 | 0x04 | 0x12, _) => cb.mem.read_n(cpu + 4 * k as u64, 4).unwrap_or(0) as u32 as f32,
-                        (0x0A | 0x1D | 0x0D | 0x0B, 1) => cb.mem.read_n(cpu + k as u64, 1).unwrap_or(0) as f32 / 255.0,
+                        // 8-bit components (R8G8B8A8, R8G8, R8, A8B8G8R8): type 1 SNORM, 2 UNORM, 3 SINT, 4 UINT, 5 USCALED, 6 SSCALED
+                        (0x0A | 0x1D | 0x0D | 0x0B, t) => {
+                            let v = cb.mem.read_n(cpu + k as u64, 1).unwrap_or(0) as u8;
+                            match t { 1 => ((v as i8) as f32 / 127.0).max(-1.0), 2 => v as f32 / 255.0, 3 | 6 => (v as i8) as f32, _ => v as f32 }
+                        }
+                        // 16-bit components (R16G16B16A16 0x03, R16G16 0x0F, R16 0x1B)
+                        (0x03 | 0x0F | 0x1B, t) => {
+                            let v = cb.mem.read_n(cpu + 2 * k as u64, 2).unwrap_or(0) as u16;
+                            match t { 1 => ((v as i16) as f32 / 32767.0).max(-1.0), 2 => v as f32 / 65535.0, 3 | 6 => (v as i16) as f32, _ => v as f32 }
+                        }
                         _ => cb.mem.read_n(cpu + k as u64, 1).unwrap_or(0) as f32,
                     };
                     t.attr_in[0x20 + a * 4 + k] = val;

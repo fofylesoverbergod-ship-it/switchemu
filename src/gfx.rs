@@ -254,8 +254,9 @@ impl Gfx {
         let Some(&(base, size)) = self.nvmap.get(&s.nvmap_id) else { return };
         let addr = base + s.offset as u64;
         let bpp = 4usize;
-        let w = (s.width as usize).min(SCREEN_W);
-        let h = (s.height as usize).min(SCREEN_H);
+        let w = s.width as usize;
+        let h = s.height as usize;
+        if w == 0 || h == 0 { return; }
         let mut raw = vec![0u8; size.saturating_sub(s.offset) as usize];
         if mem.read(addr, &mut raw).is_err() {
             return;
@@ -268,8 +269,11 @@ impl Gfx {
         let pitch = s.pitch as usize;
         let bh = 1usize << s.block_height_log2;
         let gobs_x = pitch.div_ceil(64);
-        for y in 0..h {
-            for x in 0..w {
+        // the compositor scales the layer to the whole screen (nearest neighbour)
+        for oy in 0..SCREEN_H {
+            let y = oy * h / SCREEN_H;
+            for ox in 0..SCREEN_W {
+                let x = ox * w / SCREEN_W;
                 let xb = x * bpp;
                 let off = if s.layout == 3 {
                     let block_row = y / (8 * bh);
@@ -287,7 +291,7 @@ impl Gfx {
                 };
                 if off + 4 <= raw.len() {
                     let (r, g, b) = (raw[off], raw[off + 1], raw[off + 2]);
-                    self.frame[y * SCREEN_W + x] = ((r as u32) << 16) | ((g as u32) << 8) | b as u32;
+                    self.frame[oy * SCREEN_W + ox] = ((r as u32) << 16) | ((g as u32) << 8) | b as u32;
                 }
             }
         }
