@@ -486,6 +486,9 @@ impl Cpu {
         if i & 0x9F20_0400 == 0x0E20_0400 {
             return self.simd_three_same(i, pc);
         }
+        if i & 0x9F20_0C00 == 0x0E20_0000 {
+            return self.simd_three_diff(i, pc);
+        }
         if i & 0x9F3E_0C00 == 0x0E20_0800 {
             return self.simd_two_misc(i, pc);
         }
@@ -855,6 +858,18 @@ impl Cpu {
                 (0b00110, true) => cmp(x > y),
                 (0b00111, false) => cmp(sx >= sy),
                 (0b00111, true) => cmp(x >= y),
+                // SABD / UABD, SABA / UABA (accumulate into the destination lane)
+                (0b01110, false) => (sx as i128 - sy as i128).unsigned_abs() as u64,
+                (0b01110, true) => x.abs_diff(y),
+                (0b01111, false) => lane(self.vr[rd], k, es).wrapping_add((sx as i128 - sy as i128).unsigned_abs() as u64),
+                (0b01111, true) => lane(self.vr[rd], k, es).wrapping_add(x.abs_diff(y)),
+                // SHADD / UHADD, SRHADD / URHADD, SHSUB / UHSUB
+                (0b00000, false) => ((sx as i128 + sy as i128) >> 1) as u64,
+                (0b00000, true) => ((x as i128 + y as i128) >> 1) as u64,
+                (0b00010, false) => ((sx as i128 + sy as i128 + 1) >> 1) as u64,
+                (0b00010, true) => ((x as i128 + y as i128 + 1) >> 1) as u64,
+                (0b00100, false) => ((sx as i128 - sy as i128) >> 1) as u64,
+                (0b00100, true) => ((x as i128 - y as i128) >> 1) as u64,
                 (0b01100, false) => sx.max(sy) as u64,
                 (0b01100, true) => x.max(y),
                 (0b01101, false) => sx.min(sy) as u64,
@@ -887,6 +902,75 @@ impl Cpu {
                 _ => return Err(format!("unimplemented SIMD int op {:#010x} at {:#x}", i, pc)),
             };
             set_lane(&mut out, k, es, r & all_ones(es));
+        }
+        self.vr[rd] = out;
+        Ok(Step::Ok)
+    }
+
+    /// Three registers of different widths: long (...L), wide (...W), narrow-high (...HN), MULL/MLAL.
+    fn simd_three_diff(&mut self, i: u32, pc: u64) -> R {
+        let q = bit(i, 30) == 1;
+        let u = bit(i, 29) == 1;
+        let size = field(i, 22, 2);
+        let op = field(i, 12, 4);
+        let (rd, rn, rm) = (field(i, 0, 5) as usize, field(i, 5, 5) as usize, field(i, 16, 5) as usize);
+        let (a, b, d) = (self.vr[rn], self.vr[rm], self.vr[rd]);
+        if op == 0xE {
+            // PMULL / PMULL2: carry-less multiply (8-bit lanes or one 64-bit lane)
+            let clmul = |x: u128, y: u128| { let mut r = 0u128; for k in 0..64 { if (y >> k) & 1 != 0 { r ^= x << k; } } r };
+            let out = match size {
+                0 => { let mut o = 0u128; for k in 0..8 { let j = k + if q { 8 } else { 0 }; set_lane(&mut o, k, 16, clmul(lane(a, j, 8) as u128, lane(b, j, 8) as u128) as u64); } o }
+                3 => { let j = q as u32; clmul(lane(a, j, 64) as u128, lane(b, j, 64) as u128) }
+                _ => return Err(format!("bad PMULL {:#010x} at {:#x}", i, pc)),
+            };
+            self.vr[rd] = out;
+            return Ok(Step::Ok);
+        }
+        if size == 3 { return Err(format!("unimplemented SIMD/FP {:#010x} at {:#x}", i, pc)); }
+        let es = 8u32 << size;
+        let we = es * 2;
+        let n = 64 / es; // narrow lanes in a half
+        let half = if q { n } else { 0 };
+        let ext = |v: u64, w: u32| -> i128 { if u { (v & ((1u128 << w) - 1) as u64) as i128 } else { ((v << (64 - w)) as i64 >> (64 - w)) as i128 } };
+        let wm = (1u128 << we) - 1;
+        // narrowing high (ADDHN/SUBHN + rounding forms): result goes to the low or high half of rd
+        if op == 4 || op == 6 {
+            let mut out = if q { d & (u64::MAX as u128) } else { 0 };
+            for k in 0..n {
+                let (x, y) = (lane(a, k, we) as u128, lane(b, k, we) as u128);
+                let mut r = if op == 4 { x.wrapping_add(y) } else { x.wrapping_sub(y) } & wm;
+                if u { r = (r + (1u128 << (es - 1))) & wm; } // RADDHN / RSUBHN
+                set_lane(&mut out, k + half, es, (r >> es) as u64);
+            }
+            self.vr[rd] = out;
+            return Ok(Step::Ok);
+        }
+        let mut out = 0u128;
+        for k in 0..n {
+            let xn = ext(lane(a, k + half, es), es);
+            let yn = ext(lane(b, k + half, es), es);
+            let xw = ext(lane(a, k, we), we);
+            let acc = ext(lane(d, k, we), we);
+            let r: i128 = match op {
+                0 => xn + yn,
+                1 => xw + yn,
+                2 => xn - yn,
+                3 => xw - yn,
+                5 => acc + (xn - yn).abs(),
+                7 => (xn - yn).abs(),
+                8 => acc + xn * yn,
+                0xA => acc - xn * yn,
+                0xC => xn * yn,
+                9 | 0xB | 0xD if !u => {
+                    // SQDMLAL / SQDMLSL / SQDMULL: saturating doubling
+                    let lim = (1i128 << (we - 1)) - 1;
+                    let p = (2 * xn * yn).clamp(-lim - 1, lim);
+                    let v = match op { 9 => acc + p, 0xB => acc - p, _ => p };
+                    v.clamp(-lim - 1, lim)
+                }
+                _ => return Err(format!("unimplemented SIMD/FP {:#010x} at {:#x}", i, pc)),
+            };
+            set_lane(&mut out, k, we, (r as u128 & wm) as u64);
         }
         self.vr[rd] = out;
         Ok(Step::Ok)
@@ -1246,6 +1330,18 @@ mod tests {
         let (c, mut m) = run(&[0x4F02E420, 0x4F00E421, 0x4E218402, 0x3D800022, 0x3DC00023], |c| c.x[1] = 0x8000);
         assert_eq!(c.vr[3], 0x4242_4242_4242_4242_4242_4242_4242_4242u128);
         assert_eq!(m.read_n(0x8008, 8).unwrap(), 0x4242_4242_4242_4242);
+    }
+
+    #[test]
+    fn three_different_long_ops() {
+        // uaddl v23.8h, v22.8b, v22.8b
+        let (c, _) = run(&[0x2E3602D7], |c| c.vr[22] = 0x0102_0304_0506_07FF);
+        assert_eq!(c.vr[23], 0x0002_0004_0006_0008_000A_000C_000E_01FE);
+        // umull v0.8h, v1.8b, v2.8b ; smull v3.4s, v1.4h, v2.4h
+        let (c, _) = run(&[0x2E22C020, 0x0E62C023], |c| { c.vr[1] = 0xFFFF_0000_0000_00FF; c.vr[2] = 0x0002_0000_0000_0003; });
+        assert_eq!(super::lane(c.vr[0], 0, 16), 0x2FD);
+        assert_eq!(super::lane(c.vr[0], 7, 16), 0);
+        assert_eq!(super::lane(c.vr[3], 3, 32) as u32, (-2i32) as u32); // -1 * 2
     }
 
     #[test]

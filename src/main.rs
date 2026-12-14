@@ -47,6 +47,8 @@ fn main() {
     let headless = args.iter().any(|a| a == "--headless");
     let max_frames: Option<u64> = opt("--frames").and_then(|v| v.parse().ok());
     let dump = opt("--dump");
+    let live_dump = dump.clone();
+    let mut live_frames = 0u64;
     // Scripted input: --press A:60:90 holds A during vsync frames 60..90
     let presses: Vec<(u64, u64, u64)> = args
         .windows(2)
@@ -109,6 +111,16 @@ fn main() {
             }
         }
         k.buttons = b;
+        // headless: keep the dump current so a killed run still leaves its last frame
+        if headless && k.gfx.frames != live_frames {
+            live_frames = k.gfx.frames;
+            if let Some(path) = &live_dump {
+                let mut ppm = format!("P6\n{} {}\n255\n", gfx::SCREEN_W, gfx::SCREEN_H).into_bytes();
+                for px in &k.gfx.frame { ppm.extend([(px >> 16) as u8, (px >> 8) as u8, *px as u8]); }
+                let _ = std::fs::write(path, ppm);
+                eprintln!("[emu] guest frame {live_frames} at vsync {vsyncs}");
+            }
+        }
         // keep going until the guest has shown at least one frame (slow software rendering in real-time NCE mode)
         max_frames.map_or(true, |m| vsyncs < m || (k.gfx.frames == 0 && vsyncs < m + 6000))
     };

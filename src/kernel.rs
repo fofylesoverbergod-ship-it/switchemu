@@ -235,6 +235,7 @@ impl Kernel {
             for off in 1..=n {
                 let idx = (self.cur + off) % n;
                 if self.threads[idx].state == TState::Ready {
+                    if idx != self.cur { self.threads[idx].cpu.excl = None; }
                     self.cur = idx;
                     return true;
                 }

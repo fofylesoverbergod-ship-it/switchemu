@@ -1,6 +1,7 @@
 // ARMv8 Crypto Extension check against published vectors: SHA-256("abc"), SHA-1("abc"), AES-128 (FIPS-197).
 #include <switch.h>
 #include <arm_neon.h>
+#include <arm_acle.h>
 #include <stdio.h>
 #include <string.h>
 #include <stdarg.h>
@@ -88,5 +89,18 @@ int main(int argc, char **argv) {
     uint8_t dt[16]; vst1q_u8(dt, d);
     char hex[33]; for (int i = 0; i < 16; i++) sprintf(hex + 2 * i, "%02x", ct[i]);
     out("aes %s roundtrip=%d\n", hex, memcmp(dt, pt, 16) == 0);
+    {
+        const char *m = "123456789";
+        uint32_t c = 0xFFFFFFFF, cc = 0xFFFFFFFF;
+        c = __crc32w(c, *(const uint32_t *)m);           // 4 bytes as a word
+        c = __crc32h(c, *(const uint16_t *)(m + 4));     // 2 bytes
+        c = __crc32b(c, (uint8_t)m[6]);
+        c = __crc32b(c, (uint8_t)m[7]);
+        c = __crc32b(c, (uint8_t)m[8]);
+        uint64_t q; memcpy(&q, m, 8);
+        cc = __crc32cd(cc, q);
+        cc = __crc32cb(cc, (uint8_t)m[8]);
+        out("crc32 %08x crc32c %08x\n", ~c, ~cc);
+    }
     return 0;
 }

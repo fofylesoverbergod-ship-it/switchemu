@@ -17,6 +17,8 @@ pub struct Cpu {
     pub fpcr: u64,
     pub fpsr: u64,
     pub tpidr: u64,
+    /// exclusive monitor: (address, value(s) seen by LDXR); STXR succeeds only if unchanged
+    pub excl: Option<(u64, u64, u64)>,
     pub vr: [u128; 32],
 }
 
@@ -70,7 +72,7 @@ fn decode_bitmask(n: u32, imms: u32, immr: u32, is64: bool) -> Option<u64> {
 
 impl Cpu {
     pub fn new() -> Self {
-        Cpu { x: [0; 31], sp: 0, pc: 0, n: false, z: false, c: false, v: false, tpidrro: 0, cntpct: 0, fpcr: 0, fpsr: 0, tpidr: 0, vr: [0; 32] }
+        Cpu { x: [0; 31], sp: 0, pc: 0, n: false, z: false, c: false, v: false, tpidrro: 0, cntpct: 0, fpcr: 0, fpsr: 0, tpidr: 0, excl: None, vr: [0; 32] }
     }
 
     // Register read where 31 = XZR.
@@ -450,6 +452,17 @@ impl Cpu {
                     2 => if b == 0 { 0 } else { a / b },
                     3 => if b == 0 { 0 } else if sf { (a as i64).wrapping_div(b as i64) as u64 } else { (a as u32 as i32).wrapping_div(b as u32 as i32) as u32 as u64 },
                     8..=11 => Self::shift(a, field(i, 10, 2), b as u32, sf),
+                    // CRC32B/H/W/X (0x10..0x13) and CRC32CB/CH/CW/CX (0x14..0x17): reflected, no inversion
+                    op @ 0x10..=0x17 => {
+                        let poly: u32 = if op & 4 != 0 { 0x82F6_3B78 } else { 0xEDB8_8320 };
+                        let bits = 8u32 << (op & 3);
+                        let data = self.r(rm) & if bits == 64 { u64::MAX } else { (1u64 << bits) - 1 };
+                        let mut crc = (self.r(rn) as u32) as u64 ^ data;
+                        for _ in 0..bits {
+                            crc = if crc & 1 != 0 { (crc >> 1) ^ poly as u64 } else { crc >> 1 };
+                        }
+                        crc as u32 as u64
+                    }
                     _ => return Err(format!("unknown 2-source {:#010x} at {:#x}", i, pc)),
                 };
                 self.w(rd, mask(res));
@@ -478,7 +491,8 @@ impl Cpu {
             }
             24 => {
                 // Load/store exclusive & acquire/release (LDXR/STXR/LDAXR/STLXR/LDAR/STLR, pairs).
-                // Single-threaded: exclusive stores always succeed.
+                // Exclusive stores succeed only if the location still holds what LDXR saw and this
+                // thread was not switched out in between (the scheduler clears the monitor).
                 let size = 1usize << field(i, 30, 2);
                 let load = bit(i, 22) == 1;
                 let pair = bit(i, 21) == 1 && bit(i, 23) == 0;
@@ -490,12 +504,27 @@ impl Cpu {
                 let esz = if pair && field(i, 30, 2) == 2 { 4 } else { esz };
                 if load {
                     let v = mem.read_n(addr, esz).map_err(mf)?;
-                    self.w(rd, v);
+                    let mut v2 = 0;
                     if pair {
-                        let v2 = mem.read_n(addr + esz as u64, esz).map_err(mf)?;
-                        self.w(rt2, v2);
+                        v2 = mem.read_n(addr + esz as u64, esz).map_err(mf)?;
                     }
+                    self.w(rd, v);
+                    if pair { self.w(rt2, v2); }
+                    if exclusive { self.excl = Some((addr, v, v2)); }
                 } else {
+                    if exclusive {
+                        let ok = match self.excl.take() {
+                            Some((a, v, v2)) if a == addr => {
+                                mem.read_n(addr, esz).map_err(mf)? == v
+                                    && (!pair || mem.read_n(addr + esz as u64, esz).map_err(mf)? == v2)
+                            }
+                            _ => false,
+                        };
+                        if !ok {
+                            self.w(rs, 1);
+                            return Ok(Step::Ok);
+                        }
+                    }
                     mem.write_n(addr, esz, self.r(rd)).map_err(mf)?;
                     if pair {
                         mem.write_n(addr + esz as u64, esz, self.r(rt2)).map_err(mf)?;

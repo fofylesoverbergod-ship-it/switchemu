@@ -97,7 +97,8 @@ pub struct Memory {
     pub regions: Vec<Region>,
     last: [usize; 4], // recently used data regions, most recent first
     code: usize,      // region of the last instruction fetch
-    pub fixed: bool,  // map regions at identical host addresses (NCE)
+    pub fixed: bool,
+    pub last_pc: u64,  // map regions at identical host addresses (NCE)
     dcache: Vec<(u64, u32, u8)>, // direct-mapped decode cache: (pc, insn, class)
 }
 
@@ -106,11 +107,12 @@ pub struct Fault(pub u64);
 
 impl Memory {
     pub fn new() -> Self {
-        Memory { regions: Vec::new(), last: [0; 4], code: 0, fixed: false, dcache: vec![(u64::MAX, 0, 0); DCACHE] }
+        Memory { regions: Vec::new(), last: [0; 4], code: 0, fixed: false, last_pc: 0, dcache: vec![(u64::MAX, 0, 0); DCACHE] }
     }
 
     #[inline(always)]
-    pub fn dcache_get(&self, pc: u64) -> Option<(u32, u8)> {
+    pub fn dcache_get(&mut self, pc: u64) -> Option<(u32, u8)> {
+        self.last_pc = pc;
         let e = self.dcache[((pc >> 2) as usize) & (DCACHE - 1)];
         if e.0 == pc { Some((e.1, e.2)) } else { None }
     }
@@ -209,7 +211,17 @@ impl Memory {
 
     /// Instruction fetch with its own region cache (code rarely leaves the image).
     #[inline]
+    /// WATCH=<hex addr>: log every guest write overlapping that 8-byte word, with the last fetched pc.
+    #[inline(always)]
+    fn watch(&self, addr: u64, len: usize, v: u64) {
+        let w = watch_addr();
+        if w != 0 && addr < w + 8 && addr + len as u64 > w {
+            eprintln!("[watch] write {addr:#x} len {len} value {v:#x} pc {:#x}", self.last_pc);
+        }
+    }
+
     pub fn fetch(&mut self, addr: u64) -> Result<u32, Fault> {
+        self.last_pc = addr;
         let code = self.code;
         if let Some(r) = self.regions.get_mut(code) {
             if Self::hit(r, addr, 4) {
@@ -236,6 +248,7 @@ impl Memory {
     }
 
     pub fn write(&mut self, addr: u64, buf: &[u8]) -> Result<(), Fault> {
+        self.watch(addr, buf.len(), buf.get(..8.min(buf.len())).map(|b| { let mut v = [0u8; 8]; v[..b.len()].copy_from_slice(b); u64::from_le_bytes(v) }).unwrap_or(0));
         let (d, o) = self.find(addr, buf.len())?;
         d[o..o + buf.len()].copy_from_slice(buf);
         Ok(())
@@ -259,8 +272,15 @@ impl Memory {
 
     #[inline]
     pub fn write_n(&mut self, addr: u64, size: usize, v: u64) -> Result<(), Fault> {
+        self.watch(addr, size, v);
         let (d, o) = self.find(addr, size)?;
         d[o..o + size].copy_from_slice(&v.to_le_bytes()[..size]);
         Ok(())
     }
+}
+
+fn watch_addr() -> u64 {
+    use std::sync::OnceLock;
+    static W: OnceLock<u64> = OnceLock::new();
+    *W.get_or_init(|| std::env::var("WATCH").ok().and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok()).unwrap_or(0))
 }
