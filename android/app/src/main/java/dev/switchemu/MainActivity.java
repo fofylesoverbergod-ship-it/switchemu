@@ -100,7 +100,8 @@ public class MainActivity extends Activity {
                 return;
             }
             String path;
-            if (size > 64L * 1024 * 1024) {
+            boolean nro = name.toLowerCase().endsWith(".nro");
+            if (!nro && size > 64L * 1024 * 1024) {
                 // big game files are read in place through the file descriptor
                 gameFd = getContentResolver().openFileDescriptor(uri, "r");
                 path = "/proc/self/fd/" + gameFd.getFd();

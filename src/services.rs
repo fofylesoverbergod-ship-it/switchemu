@@ -363,7 +363,7 @@ fn file_cmd(mem: &mut Memory, req: &Req, path: &str, c: u32) -> Result<Reply, St
         0 => {
             let (off, size) = (req.u64_at(8), req.u64_at(16) as usize);
             let (addr, bsize) = out_buf(req).unwrap_or((0, 0));
-            let mut f = std::fs::File::open(path).map_err(|e| format!("open {path}: {e}"))?;
+            let mut f = crate::nca::open_file(std::path::Path::new(&path)).map_err(|e| format!("open {path}: {e}"))?;
             f.seek(SeekFrom::Start(off)).map_err(|e| e.to_string())?;
             let mut buf = vec![0u8; size.min(bsize)];
             let mut n = 0;

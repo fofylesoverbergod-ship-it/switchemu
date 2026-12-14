@@ -25,7 +25,7 @@ pub(crate) fn hfs0(f: &mut File, base: u64) -> Result<Vec<(String, Span)>, Strin
 
 pub fn load(path: &Path) -> Result<(Vec<u8>, Option<NcaStorage>), String> {
     let keys = Keys::find(path)?;
-    let mut f = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut f = crate::nca::open_file(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let head = read_at(&mut f, 0x100, 0x100)?;
     if &head[0..4] != b"HEAD" { return Err("not an XCI (missing HEAD magic)".into()); }
     let root = u64le(&head, 0x30);

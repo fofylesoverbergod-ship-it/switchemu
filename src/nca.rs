@@ -221,7 +221,7 @@ fn nca_exefs(f: &mut File, nca: &NcaInfo, keys: &Keys, tickets: &HashMap<String,
 /// Loads the ExeFS of a game from an .nsp or a single .nca file.
 pub fn load_exefs(path: &Path) -> Result<(Vec<u8>, Option<NcaStorage>), String> {
     let keys = Keys::find(path)?;
-    let mut f = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut f = open_file(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let len = f.metadata().map_err(|e| e.to_string())?.len();
     let mut tickets = HashMap::new();
     let mut ncas = Vec::new();
@@ -276,7 +276,7 @@ pub fn load_game(path: &Path) -> Result<(Vec<u8>, Option<Box<dyn Storage>>), Str
         return crate::xci::load(path).map(boxed);
     }
     // NSP: a PFS0 whose files are NCAs (detected by content: Android passes /proc/self/fd paths)
-    if let Ok(mut f) = File::open(path) {
+    if let Ok(mut f) = open_file(path) {
         let mut magic = [0u8; 4];
         if f.read_exact(&mut magic).is_ok() && &magic == b"PFS0" {
             if let Ok(entries) = pfs0_entries(&mut f, 0) {
@@ -285,4 +285,23 @@ pub fn load_game(path: &Path) -> Result<(Vec<u8>, Option<Box<dyn Storage>>), Str
         }
     }
     Ok((std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?, None))
+}
+
+/// Opens a file; `/proc/self/fd/N` (an Android content-provider descriptor that some systems
+/// refuse to reopen by path) is duplicated directly instead.
+pub fn open_file(path: &Path) -> std::io::Result<File> {
+    match File::open(path) {
+        Ok(f) => Ok(f),
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        Err(e) => {
+            use std::os::fd::FromRawFd;
+            let fd: i32 = path.to_str().and_then(|p| p.strip_prefix("/proc/self/fd/")).and_then(|n| n.parse().ok()).ok_or(e)?;
+            let d = unsafe { libc::dup(fd) };
+            if d < 0 { return Err(std::io::Error::last_os_error()); }
+            unsafe { libc::lseek(d, 0, libc::SEEK_SET) };
+            Ok(unsafe { File::from_raw_fd(d) })
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        Err(e) => Err(e),
+    }
 }
