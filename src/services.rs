@@ -314,6 +314,8 @@ fn err(code: u32) -> Reply {
 
 fn fs_cmd(k: &mut Kernel, mem: &mut Memory, req: &Req, c: u32, root: &std::path::Path) -> Result<Reply, String> {
     use std::fs;
+    // a real SD card always has /switch (homebrew create their folders inside it)
+    if root == k.sdmc_root.as_path() { let _ = fs::create_dir_all(root.join("switch")); }
     let alias = k.path_alias.clone().map(|(rel, host)| (root.join(rel), host));
     let p = || host_path(root, &alias, mem, req, 0);
     let mut p = p;
@@ -325,7 +327,10 @@ fn fs_cmd(k: &mut Kernel, mem: &mut Memory, req: &Req, c: u32, root: &std::path:
             match f { Ok(f) => { let _ = f.set_len(req.u64_at(8)); Reply::ok() } Err(_) => err(FS_NOT_FOUND) }
         }
         1 => if fs::remove_file(p()?).is_ok() { Reply::ok() } else { err(FS_NOT_FOUND) },
-        2 => if fs::create_dir(p()?).is_ok() { Reply::ok() } else { err(FS_EXISTS) },
+        2 => {
+            let path = p()?;
+            if path.exists() { err(FS_EXISTS) } else if fs::create_dir(&path).is_ok() { Reply::ok() } else { err(FS_NOT_FOUND) }
+        }
         3 => if fs::remove_dir(p()?).is_ok() { Reply::ok() } else { err(FS_NOT_FOUND) },
         4 => if fs::remove_dir_all(p()?).is_ok() { Reply::ok() } else { err(FS_NOT_FOUND) },
         5 | 6 => {

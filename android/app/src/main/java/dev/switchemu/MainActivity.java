@@ -16,7 +16,7 @@ import java.io.FileOutputStream;
 import java.io.InputStream;
 
 public class MainActivity extends Activity {
-    private static final int PICK = 1, PICK_KEYS = 2;
+    private static final int PICK = 1, PICK_KEYS = 2, PICK_ZIP = 3;
     private android.os.ParcelFileDescriptor gameFd; // kept open while a big game file is read in place
     private EmuView view;
     private Button open, openSafe;
@@ -43,6 +43,10 @@ public class MainActivity extends Activity {
         menu.addView(open);
         menu.addView(openSafe);
         menu.addView(keys);
+        Button zip = new Button(this);
+        zip.setText("Import game data (.zip) to SD");
+        zip.setOnClickListener(v -> pick(PICK_ZIP));
+        menu.addView(zip);
         root.addView(menu, new FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.CENTER));
         setContentView(root);
@@ -79,7 +83,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onActivityResult(int req, int res, Intent data) {
         super.onActivityResult(req, res, data);
-        if ((req != PICK && req != PICK_KEYS) || res != RESULT_OK || data == null) return;
+        if ((req != PICK && req != PICK_KEYS && req != PICK_ZIP) || res != RESULT_OK || data == null) return;
         try {
             Uri uri = data.getData();
             String name = "app.nro";
@@ -93,6 +97,26 @@ public class MainActivity extends Activity {
                 }
             }
             File sdmc = sdmcDir();
+            if (req == PICK_ZIP) {
+                // unpack into the emulated SD card keeping the archive's folders (e.g. switch/<game>/...)
+                int n = 0;
+                try (java.util.zip.ZipInputStream z = new java.util.zip.ZipInputStream(getContentResolver().openInputStream(uri))) {
+                    String root = sdmc.getCanonicalPath() + File.separator;
+                    byte[] buf = new byte[1 << 16];
+                    for (java.util.zip.ZipEntry e; (e = z.getNextEntry()) != null; ) {
+                        File f = new File(sdmc, e.getName());
+                        if (!f.getCanonicalPath().startsWith(root)) continue; // no ../ escapes
+                        if (e.isDirectory()) { f.mkdirs(); continue; }
+                        f.getParentFile().mkdirs();
+                        try (java.io.FileOutputStream o = new java.io.FileOutputStream(f)) {
+                            for (int r; (r = z.read(buf)) > 0; ) o.write(buf, 0, r);
+                        }
+                        n++;
+                    }
+                }
+                Toast.makeText(this, "imported " + n + " files to SD", Toast.LENGTH_LONG).show();
+                return;
+            }
             if (req == PICK_KEYS) {
                 String target = name.toLowerCase().contains("title") ? "title.keys" : "prod.keys";
                 copy(uri, new File(sdmc, target));

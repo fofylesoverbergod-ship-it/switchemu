@@ -489,6 +489,17 @@ impl Cpu {
         if i & 0x9F20_0C00 == 0x0E20_0000 {
             return self.simd_three_diff(i, pc);
         }
+        if i & 0xFFE0_FC00 == 0x5E00_0400 {
+            // DUP (scalar, element) / MOV Bd|Hd|Sd|Dd, Vn.T[index]
+            let imm5 = field(i, 16, 5);
+            if imm5 & 0xF == 0 { return unimpl(); }
+            let sz = imm5.trailing_zeros();
+            let es = 8u32 << sz;
+            let idx = imm5 >> (sz + 1);
+            let v = lane(self.vr[field(i, 5, 5) as usize], idx, es);
+            self.vr[field(i, 0, 5) as usize] = v as u128;
+            return Ok(Step::Ok);
+        }
         if i & 0x9F3E_0C00 == 0x0E20_0800 {
             return self.simd_two_misc(i, pc);
         }
@@ -875,6 +886,16 @@ impl Cpu {
                 (0b01101, false) => sx.min(sy) as u64,
                 (0b01101, true) => x.min(y),
                 (0b10011, false) => x.wrapping_mul(y),
+                // SQADD / UQADD / SQSUB / UQSUB (saturating)
+                (0b00001, _) | (0b00101, _) => {
+                    let (lo, hi): (i128, i128) = if u { (0, (1i128 << es) - 1) } else { (-(1i128 << (es - 1)), (1i128 << (es - 1)) - 1) };
+                    let (p, q2) = if u { (x as i128, y as i128) } else { (sx as i128, sy as i128) };
+                    let r = if opcode == 0b00001 { p + q2 } else { p - q2 };
+                    if r < lo || r > hi { self.fpsr |= 1 << 27; }
+                    r.clamp(lo, hi) as u64
+                }
+                (0b10010, false) => lane(self.vr[rd], k, es).wrapping_add(x.wrapping_mul(y)), // MLA
+                (0b10010, true) => lane(self.vr[rd], k, es).wrapping_sub(x.wrapping_mul(y)),  // MLS
                 (0b10111, false) | (0b10100, _) | (0b10101, _) => {
                     // ADDP / SMAXP / UMAXP / SMINP / UMINP over concat(a, b)
                     let src = |j: u32| if j < n { lane(a, j, es) } else { lane(b, j - n, es) };
@@ -1011,6 +1032,21 @@ impl Cpu {
                 return Ok(Step::Ok);
             }
         }
+        if (opcode == 0b00010 || opcode == 0b00110) && size < 3 {
+            // SADDLP/UADDLP (pairwise add long), SADALP/UADALP (accumulate)
+            let es = 8u32 << size;
+            let we = es * 2;
+            let ext = |v: u64| -> u64 { if u { v } else { (((v << (64 - es)) as i64) >> (64 - es)) as u64 } };
+            let d = self.vr[rd];
+            let mut o = 0u128;
+            for k in 0..bits / we {
+                let mut r = ext(lane(a, 2 * k, es)).wrapping_add(ext(lane(a, 2 * k + 1, es)));
+                if opcode == 0b00110 { r = r.wrapping_add(lane(d, k, we)); }
+                set_lane(&mut o, k, we, r & all_ones(we));
+            }
+            self.vr[rd] = o & qmask;
+            return Ok(Step::Ok);
+        }
         if (opcode, u) == (0b10011, true) && size < 3 {
             // SHLL/SHLL2: widen each element of the low/high half, shift left by the element size
             let es = 8u32 << size;
@@ -1078,7 +1114,7 @@ impl Cpu {
                     set_lane(&mut out, k, es, r & all_ones(es));
                 }
             }
-            _ if size >= 2 || matches!(opcode, 0b11101) => {
+            _ if size >= 2 || (0b11000..=0b11101).contains(&opcode) => {
                 // FP two-reg misc
                 let es = if size & 1 == 1 { 64 } else { 32 };
                 let n = bits / es;
@@ -1091,6 +1127,20 @@ impl Cpu {
                         (0b11111, true, 1) => from_f(x.sqrt(), es),
                         (0b11101, false, 0) => from_f(sext(xb, es) as f64, es),
                         (0b11101, true, 0) => from_f(xb as f64, es),
+                        // FRINTN/M/A/X (o2=0), FRINTP/Z/I (o2=1)
+                        (0b11000, false, 0) => from_f(x.round_ties_even(), es),
+                        (0b11001, false, 0) => from_f(x.floor(), es),
+                        (0b11000, true, 0) => from_f(x.round(), es),
+                        (0b11001, true, 0) | (0b11001, true, 1) => from_f(x.round_ties_even(), es),
+                        (0b11000, false, 1) => from_f(x.ceil(), es),
+                        (0b11001, false, 1) => from_f(x.trunc(), es),
+                        // FCVTNS/MS/AS/PS (+U), rounding then convert with saturation
+                        (0b11010 | 0b11011 | 0b11100, _, 0) | (0b11010, _, 1) => {
+                            let y = match (opcode, size >> 1) { (0b11010, 0) => x.round_ties_even(), (0b11011, 0) => x.floor(), (0b11100, 0) => x.round(), _ => x.ceil() };
+                            match (u, es) { (false, 32) => (y as i32) as u32 as u64, (false, _) => y as i64 as u64, (true, 32) => y as u32 as u64, _ => y as u64 }
+                        }
+                        (0b11101, true, 1) => from_f(1.0 / x.sqrt(), es), // FRSQRTE (exact)
+                        (0b11101, false, 1) => from_f(1.0 / x, es),       // FRECPE (exact)
                         (0b11011, false, 1) => if es == 32 { (x as i32) as u32 as u64 } else { x as i64 as u64 },
                         (0b11011, true, 1) => if es == 32 { x as u32 as u64 } else { x as u64 },
                         _ => return Err(format!("unimplemented SIMD FP misc {:#010x} at {:#x}", i, pc)),
