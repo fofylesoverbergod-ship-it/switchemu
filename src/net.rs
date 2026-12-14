@@ -75,7 +75,10 @@ impl Net {
                 *s = Sock::Tcp { s: t, nonblock };
                 (0, 0)
             }
-            Err(_) => (-1, ECONNREFUSED),
+            Err(e) => {
+                if std::env::var_os("NET_TRACE").is_some() { eprintln!("[net] connect {a}: {e}"); }
+                (-1, ECONNREFUSED)
+            }
         }
     }
 
@@ -148,5 +151,26 @@ impl Net {
             Some(_) => (0, 0),
             None => (-1, EBADF),
         }
+    }
+}
+
+/// Host name -> IPv4 addresses via the host resolver (numeric names pass through).
+pub fn resolve(host: &str) -> Vec<Ipv4Addr> {
+    use std::net::ToSocketAddrs;
+    if let Ok(ip) = host.parse::<Ipv4Addr>() { return vec![ip]; }
+    match (host, 0u16).to_socket_addrs() {
+        Ok(it) => {
+            let mut v: Vec<Ipv4Addr> = it.filter_map(|a| match a { std::net::SocketAddr::V4(a) => Some(*a.ip()), _ => None }).collect();
+            v.dedup();
+            v
+        }
+        Err(_) => Vec::new(),
+    }
+}
+
+impl Net {
+    /// A second handle to a connected TCP socket (the ssl service drives TLS over it).
+    pub fn clone_stream(&self, fd: i32) -> Option<TcpStream> {
+        match self.socks.get(&fd) { Some(Sock::Tcp { s, .. }) => s.try_clone().ok(), _ => None }
     }
 }

@@ -105,7 +105,7 @@ jobs:
           $E homebrew/audio/audio.nro --headless --frames 600 --wav a.wav | grep -q "played 10 buffers"; python3 homebrew/audio/check.py a.wav
           $E homebrew/cryptotest/cryptotest.nro --headless | tee o.txt; grep -q "sha256 ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" o.txt; grep -q "sha1 a9993e364706816aba3e25717850c26c9cd0d89d" o.txt; grep -q "aes 69c4e0d86a7b0430d8cdb78070b4c55a roundtrip=1" o.txt
           $E homebrew/audren/audren.nro --headless --frames 600 --wav b.wav | tee o.txt; grep -q "played 48000+22050 samples, done=1" o.txt; python3 homebrew/audio/check.py b.wav
-          $E homebrew/services/services.nso --headless --frames 30 --sdmc sv/sdmc | tee o.txt; for w in "users=1 nick=Player preselected=same" "ok=1 tz=UTC" "lang=en-US id=1" "online=0" "count=0" "restricted=0" "nonzero=1" "read=level 7" "services done"; do grep -q "$w" o.txt || { echo "missing: $w"; exit 1; }; done
+          $E homebrew/services/services.nso --headless --frames 30 --sdmc sv/sdmc | tee o.txt; for w in "users=1 nick=Player preselected=same" "ok=1 tz=UTC" "lang=en-US id=1" "online=1" "count=0" "restricted=0" "nonzero=1" "read=level 7" "services done"; do grep -q "$w" o.txt || { echo "missing: $w"; exit 1; }; done
           $E homebrew/romfs/romfs.nso --headless --frames 50 --romfs homebrew/romfs/romfs.pfs0 | tee o.txt; grep -q "checksum 89239558" o.txt; grep -q "hello from romfs" o.txt
           $E homebrew/gfxtest/gfxtest.pfs0 --headless --frames 60 --press PLUS:50:52 | tee o.txt; grep -q "PLUS pressed" o.txt
           $E homebrew/gpuclear/gpuclear.nro --headless --frames 60 --press PLUS:30:32 --dump gpu.ppm 2>&1 | tee o.txt
@@ -149,7 +149,7 @@ jobs:
             $E homebrew/fptest/fptest.nso --headless $mode | grep -q "strlen = 999"
             $E homebrew/audio/audio.nro --headless --frames 600 --wav a.wav $mode | grep -q "played 10 buffers"; python3 homebrew/audio/check.py a.wav
             $E homebrew/audren/audren.nro --headless --frames 600 --wav b.wav $mode | tee o.txt; grep -q "done=1" o.txt; python3 homebrew/audio/check.py b.wav
-            rm -rf sv; $E homebrew/services/services.nso --headless --frames 30 --sdmc sv/sdmc $mode | tee o.txt; for w in "users=1 nick=Player preselected=same" "ok=1 tz=UTC" "lang=en-US id=1" "online=0" "count=0" "restricted=0" "nonzero=1" "read=level 7" "services done"; do grep -q "$w" o.txt || { echo "missing: $w"; exit 1; }; done
+            rm -rf sv; $E homebrew/services/services.nso --headless --frames 30 --sdmc sv/sdmc $mode | tee o.txt; for w in "users=1 nick=Player preselected=same" "ok=1 tz=UTC" "lang=en-US id=1" "online=1" "count=0" "restricted=0" "nonzero=1" "read=level 7" "services done"; do grep -q "$w" o.txt || { echo "missing: $w"; exit 1; }; done
             $E homebrew/romfs/romfs.nso --headless --frames 50 --romfs homebrew/romfs/romfs.pfs0 $mode | tee o.txt; grep -q "checksum 89239558" o.txt
             $E homebrew/gfxtest/gfxtest.pfs0 --headless --frames 60 --press PLUS:50:52 $mode | tee o.txt; grep -q "PLUS pressed" o.txt
             $E homebrew/gpuclear/gpuclear.nro --headless --frames 60 --press PLUS:30:32 $mode 2>&1 | tee o.txt

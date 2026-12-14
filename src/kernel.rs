@@ -81,6 +81,7 @@ pub struct Kernel {
     pub am_storages: Vec<Vec<u8>>,
     pub audio: crate::audio::Audio,
     pub net: crate::net::Net,
+    pub ssl: crate::ssl::Ssl,
     /// guest (fp, lr) at the current SVC, for debug backtraces
     pub svc_frame: (u64, u64),
     pub trace_range: Option<(u64, u64)>,
@@ -140,6 +141,7 @@ impl Kernel {
             am_storages: Vec::new(),
             audio: Default::default(),
             net: Default::default(),
+            ssl: Default::default(),
             svc_frame: (0, 0),
             trace_range: std::env::var("TRACE_RANGE").ok().and_then(|v| { let (a, b) = v.split_once('-')?; Some((u64::from_str_radix(a, 16).ok()?, u64::from_str_radix(b, 16).ok()?)) }),
             path_alias: None,

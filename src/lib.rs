@@ -21,6 +21,7 @@ pub mod hle;
 pub mod audio;
 pub mod audren;
 pub mod net;
+pub mod ssl;
 pub mod services;
 #[cfg(target_os = "android")]
 mod android;

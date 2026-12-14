@@ -132,6 +132,8 @@ fn new_storage(k: &mut Kernel, data: Vec<u8>) -> String {
     format!("AmStorage:{id}")
 }
 
+fn offline() -> bool { std::env::var_os("SWITCHEMU_OFFLINE").is_some() }
+
 pub fn dispatch(k: &mut Kernel, mem: &mut Memory, req: &Req) -> Result<Option<Reply>, String> {
     let kind = match req.kind {
         "acc:u0" | "acc:u1" | "acc:su" | "acc:aa" => "acc",
@@ -301,20 +303,114 @@ pub fn dispatch(k: &mut Kernel, mem: &mut Memory, req: &Req) -> Result<Option<Re
         ("apm", 1) => Reply::ok().data(&0u32.to_le_bytes()),
         ("IApmSession", 1) => Reply::ok().data(&0x0001_0000u32.to_le_bytes()),
 
-        // ---------------- nifm (offline) ----------------
+        // ---------------- nifm: connected over "ethernet" unless SWITCHEMU_OFFLINE is set ----------------
         ("nifm", 4) | ("nifm", 5) => Reply::ok().obj("INifmGeneral"),
         ("INifmGeneral", 4) => Reply::ok().obj("INifmRequest"),
         ("INifmGeneral", 1) => { write_out(mem, req, &[0u8; 4])?; Reply::ok() }
-        ("INifmGeneral", 12) | ("INifmGeneral", 18) | ("INifmGeneral", 5) => Reply::err(NIFM_NOT_CONNECTED),
-        ("INifmGeneral", 21) | ("INifmGeneral", 22) => Reply::ok().data(&[0u8; 8]),
-        ("INifmRequest", 0) => Reply::ok().data(&1u32.to_le_bytes()),
-        ("INifmRequest", 1) => Reply::err(NIFM_NOT_CONNECTED),
+        _ if kind.starts_with("INifm") && offline() && matches!((kind, req.cmd), ("INifmGeneral", 12 | 18 | 5) | ("INifmRequest", 1)) => Reply::err(NIFM_NOT_CONNECTED),
+        ("INifmGeneral", 12) => Reply::ok().data(&[10, 0, 0, 2]), // GetCurrentIpAddress
+        ("INifmGeneral", 18) => Reply::ok().data(&[2, 3, 4, 0]), // type ethernet, strength 3, status connected
+        ("INifmGeneral", 5) => { write_out(mem, req, &[0u8; 0x17C])?; Reply::ok() }
+        ("INifmGeneral", 21) | ("INifmGeneral", 22) => Reply::ok().data(&[(!offline()) as u8, 0, 0, 0, 0, 0, 0, 0]),
+        ("INifmRequest", 0) => Reply::ok().data(&(if offline() { 1u32 } else { 3 }).to_le_bytes()),
+        ("INifmRequest", 1) => Reply::ok(),
         ("INifmRequest", 2) => {
-            let (a, b) = (k.new_handle(Obj::Event(false)), k.new_handle(Obj::Event(false)));
+            let (a, b) = (k.new_handle(Obj::Event(true)), k.new_handle(Obj::Event(true)));
             let mut r = Reply::ok();
             r.copy.push(a);
             r.copy.push(b);
             r
+        }
+
+        // ---------------- ssl: TLS on the host over the guest's socket ----------------
+        ("ssl", 0) => Reply::ok().obj("ISslContext"),
+        ("ssl", _) => Reply::ok().data(&[0u8; 8]),
+        ("ISslContext", 2) => { let id = k.ssl.new_conn(); Reply::ok().obj(&format!("ISslConnection:{id}")) }
+        ("ISslContext", 4) | ("ISslContext", 5) | ("ISslContext", 8) | ("ISslContext", 9) => Reply::ok().data(&1u64.to_le_bytes()),
+        ("ISslContext", _) => Reply::ok().data(&[0u8; 8]),
+        (o, c) if o.starts_with("ISslConnection:") => {
+            let id: u32 = o[15..].parse().unwrap_or(0);
+            let tr = std::env::var_os("NET_TRACE").is_some();
+            let res = |r: Result<u32, u32>| match r { Ok(v) => Reply::ok().data(&v.to_le_bytes()), Err(e) => Reply::err(e) };
+            let r = match c {
+                0 => { let fd = req.u32_at(0) as i32; if let Some(x) = k.ssl.conns.get_mut(&id) { x.fd = fd; } Reply::ok().data(&fd.to_le_bytes()) }
+                1 => {
+                    let v = req.bufs.a.first().map(|&(a, n)| { let mut v = vec![0u8; n]; let _ = mem.read(a, &mut v); v }).unwrap_or_default();
+                    let host = String::from_utf8_lossy(&v[..v.iter().position(|&b| b == 0).unwrap_or(v.len())]).into_owned();
+                    if let Some(x) = k.ssl.conns.get_mut(&id) { x.host = host; }
+                    Reply::ok()
+                }
+                2 => { if let Some(x) = k.ssl.conns.get_mut(&id) { x.verify = req.u32_at(0); } Reply::ok() }
+                3 => { if let Some(x) = k.ssl.conns.get_mut(&id) { x.io_mode = req.u32_at(0); } Reply::ok() }
+                4 => Reply::ok().data(&k.ssl.conns.get(&id).map(|x| x.fd).unwrap_or(-1).to_le_bytes()),
+                6 => Reply::ok().data(&k.ssl.conns.get(&id).map(|x| x.verify).unwrap_or(0).to_le_bytes()),
+                7 => Reply::ok().data(&k.ssl.conns.get(&id).map(|x| x.io_mode).unwrap_or(1).to_le_bytes()),
+                8 => res(k.ssl.handshake(id, &k.net).map(|_| 0)),
+                9 => match k.ssl.handshake(id, &k.net) { Ok(()) => Reply::ok().data(&[0u8; 8]), Err(e) => Reply::err(e) },
+                10 => {
+                    let Some(&(addr, cap)) = req.bufs.b.iter().find(|b| b.1 > 0) else { return Ok(Some(Reply::ok().data(&0u32.to_le_bytes()))) };
+                    match k.ssl.read(id, cap) {
+                        Ok(d) => { mem.write(addr, &d).map_err(|f| format!("ssl read fault {:#x}", f.0))?; res(Ok(d.len() as u32)) }
+                        Err(e) => res(Err(e)),
+                    }
+                }
+                11 => {
+                    let v = req.bufs.a.first().map(|&(a, n)| { let mut v = vec![0u8; n]; let _ = mem.read(a, &mut v); v }).unwrap_or_default();
+                    res(k.ssl.write(id, &v).map(|n| n as u32))
+                }
+                12 => res(Ok(k.ssl.pending(id) as u32)),
+                14 => res(Ok(k.ssl.poll(id, req.u32_at(0)))),
+                16 => res(Ok(0)),
+                _ => Reply::ok().data(&[0u8; 8]),
+            };
+            if tr && !matches!(c, 12 | 14) { eprintln!("[ssl] conn {id} cmd {c} -> {:#x}", r.result); }
+            r
+        }
+
+        // ---------------- sfdnsres: resolve through the host ----------------
+        ("sfdnsres", 6) | ("sfdnsres", 12) => {
+            let rd = |mem: &mut Memory, i: usize| -> Vec<u8> {
+                let Some(&(addr, size)) = req.bufs.a.get(i) else { return Vec::new() };
+                let mut v = vec![0u8; size];
+                let _ = mem.read(addr, &mut v);
+                v
+            };
+            let cstr = |v: Vec<u8>| String::from_utf8_lossy(&v[..v.iter().position(|&b| b == 0).unwrap_or(v.len())]).into_owned();
+            let host = cstr(rd(mem, 0));
+            let port: u16 = cstr(rd(mem, 1)).parse().unwrap_or(0);
+            let hints = rd(mem, 2);
+            let be = |o: usize| hints.get(o..o + 4).map(|b| u32::from_be_bytes(b.try_into().unwrap())).unwrap_or(0);
+            let (socktype, proto) = if be(0) == 0xBEEFCAFE { (be(12), be(16)) } else { (1, 6) };
+            let addrs = crate::net::resolve(&host);
+            if std::env::var_os("NET_TRACE").is_some() { eprintln!("[dns] {host}:{port} -> {addrs:?}"); }
+            let mut out = Vec::new();
+            for ip in &addrs {
+                for v in [0xBEEFCAFEu32, 0, 2, socktype.max(1), proto, 16] { out.extend_from_slice(&v.to_be_bytes()); }
+                // libnx byte-swaps sin_port / sin_addr when deserializing (ntohs/ntohl)
+                let mut sa = crate::net::sockaddr(std::net::SocketAddrV4::new(*ip, port));
+                sa[2..4].reverse();
+                sa[4..8].reverse();
+                out.extend_from_slice(&sa);
+                out.push(0); // no canonical name
+            }
+            out.extend_from_slice(&0u32.to_le_bytes());
+            if let Some(&(addr, size)) = req.bufs.b.iter().find(|b| b.1 > 0) {
+                mem.write(addr, &out[..out.len().min(size)]).map_err(|f| format!("sfdnsres out fault {:#x}", f.0))?;
+            }
+            // EAI_NONAME = 8 (newlib numbering), errno ENOENT-ish when nothing resolved
+            let ret: i32 = if addrs.is_empty() { 8 } else { 0 };
+            let mut d = Vec::new();
+            if req.cmd == 6 {
+                d.extend_from_slice(&ret.to_le_bytes());
+                d.extend_from_slice(&0u32.to_le_bytes());
+                d.extend_from_slice(&(out.len() as u32).to_le_bytes());
+            } else {
+                d.extend_from_slice(&(out.len() as u32).to_le_bytes());
+                d.extend_from_slice(&ret.to_le_bytes());
+                d.extend_from_slice(&0u32.to_le_bytes());
+                d.extend_from_slice(&0u32.to_le_bytes());
+            }
+            Reply::ok().data(&d)
         }
 
         // ---------------- add-on content: none ----------------
@@ -355,7 +451,11 @@ pub fn dispatch(k: &mut Kernel, mem: &mut Memory, req: &Req) -> Result<Option<Re
         }
         ("fatal", _) => return Err(format!("the game called fatal (cmd {}), result {:#x}", req.cmd, req.u64_at(0) as u32)),
         ("bsd", c) => {
-            let ret = |r: (i32, u32)| Reply::ok().data(&[r.0.to_le_bytes(), r.1.to_le_bytes()].concat());
+            let tr = std::env::var_os("NET_TRACE").is_some();
+            let ret = |r: (i32, u32)| {
+                if tr { eprintln!("[bsd] cmd {c} fd {} -> {} errno {}", req.u32_at(0) as i32, r.0, r.1); }
+                Reply::ok().data(&[r.0.to_le_bytes(), r.1.to_le_bytes()].concat())
+            };
             let fd = req.u32_at(0) as i32;
             match c {
                 0 => Reply::ok().data(&0u32.to_le_bytes()),
@@ -371,6 +471,7 @@ pub fn dispatch(k: &mut Kernel, mem: &mut Memory, req: &Req) -> Result<Option<Re
                         let pfd = i32::from_le_bytes(inp[i * 8..i * 8 + 4].try_into().unwrap());
                         let ev = u16::from_le_bytes([inp[i * 8 + 4], inp[i * 8 + 5]]);
                         let r = if pfd < 0 { 0 } else { k.net.poll_one(pfd, ev) };
+                        if tr { eprintln!("[bsd] poll fd {pfd} ev {ev:#x} -> {r:#x}"); }
                         if r != 0 { ready += 1; }
                         out[i * 8 + 6..i * 8 + 8].copy_from_slice(&r.to_le_bytes());
                     }
@@ -390,6 +491,7 @@ pub fn dispatch(k: &mut Kernel, mem: &mut Memory, req: &Req) -> Result<Option<Re
                 12 => ret((-1, crate::net::EAGAIN)),
                 14 => {
                     let a = crate::services::read_auto_in(mem, req, 0)?;
+                    if tr { eprintln!("[bsd] connect {:02x?} -> {:?}", &a[..a.len().min(16)], crate::net::parse_sockaddr(&a)); }
                     ret(k.net.connect(fd, crate::net::parse_sockaddr(&a)))
                 }
                 15 | 16 => {
